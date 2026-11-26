@@ -2,7 +2,7 @@
 
 use iced::{
     Alignment, Color, Element, Length, Padding,
-    widget::{Space, column, container, mouse_area, row, text, tooltip},
+    widget::{column, container, mouse_area, row, text, tooltip},
 };
 use yapfast_core::chat::VoicePerson;
 
@@ -119,29 +119,25 @@ impl<'a> super::View<'a> {
         let avatar = self
             .cx
             .avatar(person.avatar.as_deref(), &person.name, 22.0, 11.0, opacity);
-        // The ring of someone speaking, round the avatar, outside it.
-        let avatar: Element<'a, Message> =
-            if speaking {
-                let ring = theme.live;
-                iced::widget::stack![
-                    avatar,
-                    iced::widget::pin(container(Space::new()).width(28).height(28).style(
-                        move |_| iced::widget::container::Style {
-                            border: iced::Border {
-                                color: ring,
-                                width: 2.0,
-                                radius: 14.0.into(),
-                            },
-                            ..Default::default()
-                        }
-                    ))
-                    .x(-3.0)
-                    .y(-3.0),
-                ]
-                .into()
-            } else {
-                avatar
-            };
+        // The ring of someone speaking, centered symmetrically round the avatar.
+        let ring = if speaking {
+            theme.live
+        } else {
+            Color::TRANSPARENT
+        };
+        let avatar = container(avatar)
+            .width(28)
+            .height(28)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .style(move |_| iced::widget::container::Style {
+                border: iced::Border {
+                    color: ring,
+                    width: 2.0,
+                    radius: 14.0.into(),
+                },
+                ..Default::default()
+            });
         // The name takes the room, its marks at the row's end: in its
         // display name style's font alone, in the row's own colour, as
         // names in a server show, then the server tag's chip.
@@ -165,7 +161,7 @@ impl<'a> super::View<'a> {
             ));
         }
         let mut face = row![avatar, container(name).width(Length::Fill)]
-            .spacing(8)
+            .spacing(5)
             .align_y(Alignment::Center);
         if !marks.elsewhere {
             if marks.video {
@@ -220,7 +216,7 @@ impl<'a> super::View<'a> {
         let area = mouse_area(
             container(face)
                 .padding(Padding {
-                    left: 4.0,
+                    left: 1.0,
                     right: 8.0,
                     ..Padding::ZERO
                 })

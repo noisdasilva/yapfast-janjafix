@@ -98,6 +98,7 @@ pub enum Resolution {
     P720,
     #[default]
     P1080,
+    P1440,
     /// The screen's own size, up to 4K.
     Source,
 }
@@ -114,16 +115,37 @@ pub enum StreamAudio {
     Window(u64),
 }
 
+/// Preferred video codec for a Go Live stream.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamCodec {
+    /// Best GPU codec available (AV1, then H.265, then H.264).
+    #[default]
+    Auto,
+    /// Lightest on viewer CPU, widest compatibility.
+    H264,
+    /// Sharper per Mbit/s, heavier on viewer software decoding.
+    H265,
+    /// Best quality per Mbit/s, requires newer GPUs.
+    Av1,
+}
+
 /// How a screen is shared: chosen before going live, and remembered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct StreamQuality {
     pub resolution: Resolution,
-    /// Frames a second: 15, 30 or 60.
+    /// Frames a second: 15, 30, 60 or 120.
     pub fps: u32,
     /// A sharper picture from more of the encoder's work, at about twice
     /// the CPU.
     #[serde(default)]
     pub high_quality: bool,
+    /// Optional manual P2P max bitrate in kbit/s (`None` = automatic per resolution).
+    #[serde(default)]
+    pub bitrate_kbps: Option<u32>,
+    /// Preferred encoder codec (`Auto` picks GPU AV1 -> H.265 -> H.264).
+    #[serde(default)]
+    pub codec: StreamCodec,
 }
 
 impl Default for StreamQuality {
@@ -132,6 +154,8 @@ impl Default for StreamQuality {
             resolution: Resolution::P1080,
             fps: 30,
             high_quality: false,
+            bitrate_kbps: None,
+            codec: StreamCodec::Auto,
         }
     }
 }
@@ -860,6 +884,8 @@ mod tests {
                 resolution: Resolution::Source,
                 fps: 60,
                 high_quality: true,
+                bitrate_kbps: Some(16_000),
+                codec: StreamCodec::H264,
             },
             ..Default::default()
         };

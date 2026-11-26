@@ -3934,7 +3934,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6e3919bbaa2945715f0bb6d3934a173d1e9a59ac23767fbaaef277265a7411b"
 dependencies = [
  "cfg-if",
+ "ecdsa",
  "elliptic-curve",
+ "once_cell",
+ "sha2 0.10.9",
+ "signature 2.2.0",
 ]
 
 [[package]]
@@ -6166,6 +6170,23 @@ dependencies = [
  "elliptic-curve",
  "primeorder",
  "sha2 0.10.9",
+]
+
+[[package]]
+name = "p2p-signaling"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "futures-util",
+ "hmac 0.12.1",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tokio-tungstenite 0.26.2",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -10880,6 +10901,7 @@ dependencies = [
  "windows-core 0.62.2",
  "x264-src",
  "yapfast-discord",
+ "yapfast-p2p",
 ]
 
 [[package]]
@@ -10968,6 +10990,33 @@ dependencies = [
  "ttf-parser",
  "unicode-script",
  "unicode-segmentation",
+]
+
+[[package]]
+name = "yapfast-p2p"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "chacha20poly1305 0.10.1",
+ "directories",
+ "ed25519-dalek 2.2.0",
+ "futures-util",
+ "hkdf 0.12.4",
+ "hmac 0.12.1",
+ "k256",
+ "p2p-signaling",
+ "rand 0.8.8",
+ "rustls",
+ "rustls-platform-verifier",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite 0.26.2",
+ "tracing",
+ "x25519-dalek 2.0.1",
 ]
 
 [[package]]

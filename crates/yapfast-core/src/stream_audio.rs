@@ -200,6 +200,15 @@ pub struct Capture {
 impl Capture {
     /// Starts capturing other applications' sound and sending it as Opus.
     pub fn start(sound: SoundSender, audio: crate::voice::StreamAudio) -> Result<Self> {
+        Self::start_sink(move |frame| sound.send(frame), audio)
+    }
+
+    /// Starts capturing other applications' sound and handing each Opus frame
+    /// to `send`.
+    pub fn start_sink(
+        send: impl Fn(Sound) + Send + 'static,
+        audio: crate::voice::StreamAudio,
+    ) -> Result<Self> {
         let inputs = Inputs::default();
         let stop = Arc::new(AtomicBool::new(false));
         let mut encoder = opus::Encoder::new(2, opus::Application::Audio, BITRATE)?;
@@ -231,7 +240,7 @@ impl Capture {
                     );
                     if heard {
                         match encoder.encode_float(&frame, &mut opus) {
-                            Ok(size) => sound.send(Sound {
+                            Ok(size) => send(Sound {
                                 opus: opus[..size].to_vec(),
                                 timestamp,
                             }),

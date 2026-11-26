@@ -79,4 +79,5 @@ fn filter() -> Targets {
     Targets::new()
         .with_target("yapfast", level)
         .with_target("yapfast_core", level)
+        .with_target("yapfast_p2p", level)
 }

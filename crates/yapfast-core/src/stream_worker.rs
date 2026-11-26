@@ -30,7 +30,12 @@ use yapfast_discord::{
     congestion,
     rtp::Codec,
     stream::StreamServer,
-    stream_connection::{self, Link, ReceivedSoFar, StreamReceiver, StreamSender},
+    stream_connection::{self, Link, ReceivedSoFar, SentSoFar, StreamReceiver, StreamSender},
+};
+use yapfast_p2p::{
+    AudioFrame as P2pAudioFrame, EncodedFrame as P2pEncodedFrame, LinkState as P2pLink,
+    P2pShareSession, P2pStreamReceiver, P2pStreamSender, P2pWatchSession, VideoCodec as P2pCodec,
+    VideoOrientation as P2pOrientation,
 };
 
 use livekit::webrtc::{
@@ -44,7 +49,7 @@ use crate::{
     frames::{Frames, Writer},
     picture::{I420, Turn},
     stream_audio,
-    voice::{Resolution, StreamAudio, StreamQuality, StreamStats, WatchStats},
+    voice::{Resolution, StreamAudio, StreamCodec, StreamQuality, StreamStats, WatchStats},
 };
 
 /// The argument that starts Yapfast as a stream worker.
@@ -66,6 +71,9 @@ pub const PREVIEW_HEIGHT: u32 = 720;
 /// scaled down to it.
 pub const WATCH_WIDTH: u32 = 1920;
 pub const WATCH_HEIGHT: u32 = 1080;
+/// The largest picture shown of a fork-exclusive P2P stream (up to 4K / 1440p).
+const P2P_WATCH_WIDTH: u32 = 3840;
+const P2P_WATCH_HEIGHT: u32 = 2160;
 /// The largest preview Discord shows of a stream, and how often its client
 /// sends a new one.
 const THUMBNAIL_WIDTH: u32 = 512;
@@ -97,6 +105,9 @@ pub enum Job {
         /// Encoding on the GPU's encoder, where it has one.
         #[serde(default)]
         hardware: bool,
+        /// Preferred video codec (`Auto` tries GPU AV1 -> H.265 -> H.264).
+        #[serde(default)]
+        codec: StreamCodec,
     },
     /// Receives and decodes the stream at `server`, writing pictures that
     /// fit `width` by `height` to the frames file at `frames`.
@@ -113,6 +124,19 @@ pub enum Job {
         #[serde(default)]
         deafened: bool,
         /// How loud its sound plays; see [`crate::volume`].
+        #[serde(default = "as_it_comes")]
+        volume: f32,
+    },
+    /// Receives and decodes a fork-exclusive E2EE P2P screen share (zero Discord traffic).
+    WatchP2p {
+        session: P2pWatchSession,
+        frames: PathBuf,
+        width: u32,
+        height: u32,
+        #[serde(default)]
+        speakers: Option<String>,
+        #[serde(default)]
+        deafened: bool,
         #[serde(default = "as_it_comes")]
         volume: f32,
     },
@@ -146,7 +170,7 @@ impl Job {
     fn kind(&self) -> &'static str {
         match self {
             Self::Share { .. } => "share",
-            Self::Watch { .. } => "watch",
+            Self::Watch { .. } | Self::WatchP2p { .. } => "watch",
             Self::Play { .. } => "play",
             Self::Glance { .. } => "glance",
         }
@@ -157,6 +181,7 @@ impl Job {
         match *self {
             Self::Share { width, height, .. }
             | Self::Watch { width, height, .. }
+            | Self::WatchP2p { width, height, .. }
             | Self::Play { width, height, .. }
             | Self::Glance { width, height, .. } => (width, height),
         }
@@ -308,6 +333,8 @@ fn picked(source: Source) -> Source {
 pub enum Control {
     /// Send the video to the server Discord started the stream on.
     Send(StreamServer),
+    /// Send the video over fork-exclusive E2EE P2P (zero Discord traffic).
+    SendP2p(P2pShareSession),
     /// Share this screen or window in place of the one shared, once it gives
     /// a picture; where [`portal_picks`], what the system's dialog picks. The
     /// stream goes on with the one shared until then, and when the dialog is
@@ -489,12 +516,16 @@ fn serve(mut input: Box<dyn BufRead + Send>, report: &mut dyn FnMut(Report)) {
             fps,
             effort,
             hardware,
+            codec,
         } => {
-            let fps = fps.clamp(1, 60);
+            let _full_speed = crate::audio_io::FullSpeed::hold();
+            let fps = fps.clamp(1, 120);
             let sink = Sink {
                 writer: Writer::open(&frames)?,
                 controls: received,
-                server: None,
+                target: None,
+                is_p2p: false,
+                p2p_max_bitrate: None,
                 sound: if source == Source::TestPattern {
                     StreamAudio::Off
                 } else {
@@ -505,6 +536,7 @@ fn serve(mut input: Box<dyn BufRead + Send>, report: &mut dyn FnMut(Report)) {
                 fps,
                 effort,
                 hardware,
+                codec,
                 started: Instant::now(),
                 streaming: false,
                 preview_due: None,
@@ -537,6 +569,27 @@ fn serve(mut input: Box<dyn BufRead + Send>, report: &mut dyn FnMut(Report)) {
                 controls: received,
             };
             watch(server, writer, (width, height), sound, &stop, report)
+        }
+        Job::WatchP2p {
+            session,
+            frames,
+            width,
+            height,
+            speakers,
+            deafened,
+            volume,
+        } => {
+            let _full_speed = crate::audio_io::FullSpeed::hold();
+            let writer = Writer::open(&frames)?;
+            report(Report::Ready);
+            let hearing = Arc::new(AtomicBool::new(!deafened));
+            let sound = Sound {
+                speakers,
+                hearing,
+                volume: Arc::new(stream_audio::Volume::new(volume)),
+                controls: received,
+            };
+            watch_p2p(session, writer, (width, height), sound, &stop, report)
         }
         Job::Play {
             file,
@@ -576,13 +629,138 @@ fn serve(mut input: Box<dyn BufRead + Send>, report: &mut dyn FnMut(Report)) {
     });
 }
 
-/// Where each frame goes: the UI's preview, then Discord once the stream
-/// has a server.
+fn to_p2p_codec(codec: Codec) -> P2pCodec {
+    match codec {
+        Codec::Vp8 => P2pCodec::Vp8,
+        Codec::H264 => P2pCodec::H264,
+        Codec::H265 => P2pCodec::H265,
+        Codec::Av1 => P2pCodec::Av1,
+    }
+}
+
+fn from_p2p_codec(codec: P2pCodec) -> Codec {
+    match codec {
+        P2pCodec::Vp8 => Codec::Vp8,
+        P2pCodec::H264 => Codec::H264,
+        P2pCodec::H265 => Codec::H265,
+        P2pCodec::Av1 => Codec::Av1,
+    }
+}
+
+enum ShareTarget {
+    Discord(StreamServer),
+    P2p(P2pShareSession),
+}
+
+enum OutSender {
+    Discord(StreamSender),
+    P2p(P2pStreamSender),
+}
+
+impl OutSender {
+    fn start_audio(&self, audio: StreamAudio) -> Result<stream_audio::Capture> {
+        match self {
+            Self::Discord(sender) => stream_audio::Capture::start(sender.sound(), audio),
+            Self::P2p(sender) => {
+                let tx = sender.sound();
+                stream_audio::Capture::start_sink(
+                    move |sound| {
+                        let _ = tx.try_send(P2pAudioFrame {
+                            opus: sound.opus,
+                            timestamp: sound.timestamp,
+                        });
+                    },
+                    audio,
+                )
+            }
+        }
+    }
+
+    fn send(&self, frame: stream_connection::Frame) {
+        match self {
+            Self::Discord(sender) => sender.send(frame),
+            Self::P2p(sender) => sender.send(P2pEncodedFrame {
+                data: frame.data.to_vec(),
+                codec: to_p2p_codec(frame.codec),
+                timestamp: frame.timestamp,
+                keyframe: frame.keyframe,
+                orientation: P2pOrientation::default(),
+            }),
+        }
+    }
+
+    fn resize(&self, width: u32, height: u32) {
+        match self {
+            Self::Discord(sender) => sender.resize(width, height),
+            Self::P2p(sender) => sender.resize(width, height),
+        }
+    }
+
+    fn take_keyframe_request(&self) -> bool {
+        match self {
+            Self::Discord(sender) => sender.take_keyframe_request(),
+            Self::P2p(sender) => sender.take_keyframe_request(),
+        }
+    }
+
+    fn target(&self) -> u64 {
+        match self {
+            Self::Discord(sender) => sender.target(),
+            Self::P2p(sender) => sender.target(),
+        }
+    }
+
+    fn link(&self) -> Link {
+        match self {
+            Self::Discord(sender) => sender.link(),
+            Self::P2p(sender) => match sender.link() {
+                P2pLink::Connecting => Link::Connecting,
+                P2pLink::Connected => Link::Connected,
+                P2pLink::Ended(reason) => Link::Ended(reason),
+            },
+        }
+    }
+
+    fn codec(&self) -> Option<Codec> {
+        match self {
+            Self::Discord(sender) => sender.codec(),
+            Self::P2p(sender) => sender.codec().map(from_p2p_codec),
+        }
+    }
+
+    fn sent(&self) -> SentSoFar {
+        match self {
+            Self::Discord(sender) => sender.sent(),
+            Self::P2p(sender) => {
+                let stats = sender.sent();
+                SentSoFar {
+                    video_bytes: stats.video_bytes,
+                    video_packets: 0,
+                    keyframe_requests: stats.keyframe_requests,
+                    resent: stats.resent,
+                }
+            }
+        }
+    }
+
+    fn withdraw(&self, codec: Codec) {
+        match self {
+            Self::Discord(sender) => sender.withdraw(codec),
+            Self::P2p(sender) => sender.withdraw(to_p2p_codec(codec)),
+        }
+    }
+}
+
+/// Where each frame goes: the UI's preview, then Discord or P2P once connected.
 struct Sink {
     writer: Writer,
     controls: channel::Receiver<Control>,
-    /// The server to send to from the next frame, which gives the stream its size.
-    server: Option<StreamServer>,
+    /// The server or P2P session to send to from the next frame.
+    target: Option<ShareTarget>,
+    /// True while sharing over P2P: disables Discord preview thumbnail uploads.
+    is_p2p: bool,
+    /// Maximum target bitrate (bit/s) for the active P2P session.
+    p2p_max_bitrate: Option<u64>,
     /// Outgoing audio, independent of the shared video source.
     sound: StreamAudio,
     audio_error: Option<String>,
@@ -590,6 +768,7 @@ struct Sink {
     fps: u32,
     effort: Effort,
     hardware: bool,
+    codec: StreamCodec,
     started: Instant,
     streaming: bool,
     /// When the stream's next preview is due: from when it starts.
@@ -605,7 +784,7 @@ struct Sink {
 }
 
 struct Video {
-    sender: StreamSender,
+    sender: OutSender,
     encoder: Encoder,
     /// Other applications' sound, while sharing a screen.
     sound: Option<stream_audio::Capture>,
@@ -667,7 +846,8 @@ impl Sink {
     fn frame(&mut self, picture: &mut I420Buffer) -> Result<()> {
         let (width, height) = (picture.width(), picture.height());
         let show = !self.writer.unseen();
-        let thumbnail_due = self.preview_due.is_some_and(|due| due <= Instant::now());
+        let thumbnail_due =
+            !self.is_p2p && self.preview_due.is_some_and(|due| due <= Instant::now());
         if show || thumbnail_due {
             // A thumbnail is made from the 720p picture whatever the window shows.
             let (most_width, most_height) = match self.writer.wanted() {
@@ -698,11 +878,32 @@ impl Sink {
                 self.preview_due = Some(Instant::now() + THUMBNAIL_EVERY);
             }
         }
-        if let Some(server) = self.server.take() {
+        if let Some(target) = self.target.take() {
+            match &target {
+                ShareTarget::Discord(_) => {
+                    self.is_p2p = false;
+                    self.p2p_max_bitrate = None;
+                }
+                ShareTarget::P2p(session) => {
+                    self.is_p2p = true;
+                    self.p2p_max_bitrate = Some(session.config.max_bitrate_for_height(height));
+                }
+            }
             let (offers, encoder) = self.offers(width, height)?;
-            let sender = StreamSender::start(server, width, height, self.fps, offers)?;
+            let sender = match target {
+                ShareTarget::Discord(server) => OutSender::Discord(StreamSender::start(
+                    server, width, height, self.fps, offers,
+                )?),
+                ShareTarget::P2p(session) => {
+                    let p2p_offers = offers.into_iter().map(to_p2p_codec).collect();
+                    OutSender::P2p(P2pStreamSender::start(
+                        session, width, height, self.fps, p2p_offers,
+                    )?)
+                }
+            };
             let sound = if self.sound != StreamAudio::Off {
-                stream_audio::Capture::start(sender.sound(), self.sound)
+                sender
+                    .start_audio(self.sound)
                     .inspect_err(|error| {
                         self.audio_error = Some(format!("Could not share stream audio: {error:#}"));
                         tracing::warn!(error = format!("{error:#}"), "sharing without sound");
@@ -794,9 +995,15 @@ impl Sink {
     /// then H264. Discord streams the first every viewer decodes. Each is
     /// opened to see that it opens, and only the first kept.
     fn offers(&self, width: u32, height: u32) -> Result<(Vec<Codec>, Encoder)> {
+        let preferred: &[Codec] = match self.codec {
+            StreamCodec::Auto => &GPU_CODECS,
+            StreamCodec::H264 => &[],
+            StreamCodec::H265 => &[Codec::H265],
+            StreamCodec::Av1 => &[Codec::Av1],
+        };
         let mut offers = vec![];
         let mut first = None;
-        for codec in GPU_CODECS.iter().copied().filter(|_| self.hardware) {
+        for codec in preferred.iter().copied().filter(|_| self.hardware) {
             if let Ok(encoder) = self.open(codec, width, height) {
                 offers.push(codec);
                 first.get_or_insert(encoder);
@@ -822,7 +1029,13 @@ impl Sink {
     /// `height` lines starts at before it has one.
     fn open(&self, codec: Codec, width: u32, height: u32) -> Result<Encoder> {
         let target = self.video.as_ref().map_or_else(
-            || congestion::start(stream_connection::max_bitrate(height).into()),
+            || {
+                if let Some(cap) = self.p2p_max_bitrate {
+                    cap.clamp(500_000, 8_000_000)
+                } else {
+                    congestion::start(stream_connection::max_bitrate(height).into())
+                }
+            },
             |video| video.sender.target(),
         );
         Encoder::new(
@@ -842,7 +1055,8 @@ impl Sink {
         let mut switch = None;
         while let Ok(control) = self.controls.try_recv() {
             match control {
-                Control::Send(server) => self.server = Some(server),
+                Control::Send(server) => self.target = Some(ShareTarget::Discord(server)),
+                Control::SendP2p(session) => self.target = Some(ShareTarget::P2p(session)),
                 Control::Switch(source) => switch = Some(source),
                 Control::Audio(audio) => {
                     self.sound = audio;
@@ -850,7 +1064,9 @@ impl Sink {
                         // Stop capture and discard its buffered samples before switching.
                         video.sound = None;
                         if audio != StreamAudio::Off {
-                            video.sound = stream_audio::Capture::start(video.sender.sound(), audio)
+                            video.sound = video
+                                .sender
+                                .start_audio(audio)
                                 .inspect_err(|error| {
                                     self.audio_error =
                                         Some(format!("Could not share stream audio: {error:#}"));
@@ -868,7 +1084,9 @@ impl Sink {
         match self.video.as_ref().map(|video| video.sender.link()) {
             Some(Link::Connected) if !self.streaming => {
                 self.streaming = true;
-                self.preview_due = Some(Instant::now());
+                if !self.is_p2p {
+                    self.preview_due = Some(Instant::now());
+                }
                 report(Report::Streaming);
             }
             // Discord ends the connection when it moves the stream to
@@ -1096,11 +1314,176 @@ fn watch(
     Ok(())
 }
 
+/// Adapts P2P audio frames into the ordered [`stream_connection::ReceivedSound`]
+/// stream expected by [`stream_audio::Player`], deriving 16-bit sequence numbers
+/// from the 48 kHz 20 ms sample timestamps so out-of-order and lost packets get
+/// jitter buffering and Opus PLC.
+fn p2p_sounds(
+    sounds: channel::Receiver<P2pAudioFrame>,
+) -> channel::Receiver<stream_connection::ReceivedSound> {
+    const FRAME_SAMPLES: i32 = 960;
+    let (tx, rx) = channel::sync_channel(16);
+    let _ = std::thread::Builder::new()
+        .name("yapfast-p2p-audio".into())
+        .spawn(move || {
+            let mut last: Option<(u32, u16)> = None;
+            while let Ok(audio) = sounds.recv() {
+                let sequence = match last {
+                    None => {
+                        last = Some((audio.timestamp, 0));
+                        0
+                    }
+                    Some((last_ts, last_seq)) => {
+                        let delta = audio.timestamp.wrapping_sub(last_ts) as i32;
+                        let steps = delta / FRAME_SAMPLES;
+                        let seq = if steps.unsigned_abs() < 16_000 {
+                            last_seq.wrapping_add(steps as i16 as u16)
+                        } else {
+                            last_seq.wrapping_add(1)
+                        };
+                        if delta > 0 {
+                            last = Some((audio.timestamp, seq));
+                        }
+                        seq
+                    }
+                };
+                if tx
+                    .send(stream_connection::ReceivedSound {
+                        opus: audio.opus,
+                        sequence,
+                        timestamp: audio.timestamp,
+                        ssrc: 1,
+                        arrived: Instant::now(),
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+    rx
+}
+
+/// Shows someone's fork-exclusive E2EE P2P screen share: whole frames from the
+/// P2P receiver, decoded, scaled down if needed, with Opus audio playback.
+fn watch_p2p(
+    session: P2pWatchSession,
+    mut writer: Writer,
+    (max_width, max_height): (u32, u32),
+    sound: Sound,
+    stop: &AtomicBool,
+    report: &mut dyn FnMut(Report),
+) -> Result<()> {
+    let decodes = crate::decode::DECODES
+        .iter()
+        .copied()
+        .map(to_p2p_codec)
+        .collect();
+    let mut receiver = P2pStreamReceiver::start(session, decodes)?;
+    let _player = receiver.take_sounds().and_then(|sounds| {
+        stream_audio::Player::start(
+            p2p_sounds(sounds),
+            sound.speakers,
+            sound.hearing.clone(),
+            sound.volume.clone(),
+        )
+        .inspect_err(|error| tracing::warn!(error = format!("{error:#}"), "watching without sound"))
+        .ok()
+    });
+    let mut decoder: Option<Decoder> = None;
+    let (mut scratch, mut turned) = (vec![], vec![]);
+    let mut shown = false;
+    let mut failures = 0u64;
+    while !stop.load(Ordering::Relaxed) {
+        while let Ok(control) = sound.controls.try_recv() {
+            match control {
+                Control::Hear(hearing) => sound.hearing.store(hearing, Ordering::Relaxed),
+                Control::Volume(volume) => sound.volume.set(volume),
+                _ => {}
+            }
+        }
+        if let P2pLink::Ended(reason) = receiver.link() {
+            if reason == "stopped" {
+                return Ok(());
+            }
+            bail!("Lost the stream: {reason}");
+        }
+        let Some(frame) = receiver.next(Duration::from_millis(100)) else {
+            continue;
+        };
+        let codec = from_p2p_codec(frame.codec);
+        if decoder
+            .as_ref()
+            .is_none_or(|decoder| decoder.codec() != codec)
+        {
+            decoder = Some(Decoder::new(codec)?);
+        }
+        let Some(decoder) = decoder.as_mut() else {
+            continue;
+        };
+        let picture = match decoder.decode(&frame.data) {
+            Ok(Some(picture)) => picture,
+            Ok(None) => continue,
+            Err(error) => {
+                failures += 1;
+                if failures == 1 || failures.is_multiple_of(100) {
+                    tracing::warn!(
+                        error = format!("{error:#}"),
+                        failures,
+                        keyframe = frame.keyframe,
+                        size = frame.data.len(),
+                        "a P2P stream frame didn't decode"
+                    );
+                }
+                receiver.request_keyframe();
+                continue;
+            }
+        };
+        if shown && writer.unseen() {
+            continue;
+        }
+        let most = match writer.wanted() {
+            Some((width, height)) => (width.min(max_width), height.min(max_height)),
+            None => (max_width, max_height),
+        };
+        let (width, height) = show_stream_picture(
+            &mut writer,
+            picture.i420(),
+            Turn {
+                turns: frame.orientation.turns,
+                flip: frame.orientation.flip,
+            },
+            most,
+            &mut scratch,
+            &mut turned,
+        );
+        if !shown {
+            shown = true;
+            tracing::info!(width, height, ?codec, "showing the P2P stream");
+            report(Report::Streaming);
+        }
+    }
+    Ok(())
+}
+
 /// Sleeps until the next frame is due, or returns false once told to stop.
 fn next_frame(started: Instant, frame: u64, fps: u32, stop: &AtomicBool) -> bool {
     let due = started + Duration::from_secs(frame) / fps;
     if let Some(wait) = due.checked_duration_since(Instant::now()) {
-        std::thread::sleep(wait);
+        if fps > 60 {
+            let margin = Duration::from_millis(1);
+            if let Some(sleep_for) = wait.checked_sub(margin) {
+                std::thread::sleep(sleep_for);
+            }
+            while Instant::now() < due {
+                if stop.load(Ordering::Relaxed) {
+                    return false;
+                }
+                std::hint::spin_loop();
+            }
+        } else {
+            std::thread::sleep(wait);
+        }
     }
     !stop.load(Ordering::Relaxed)
 }
@@ -1158,6 +1541,7 @@ fn bounds(resolution: Resolution) -> (u32, u32) {
     match resolution {
         Resolution::P720 => (1280, 720),
         Resolution::P1080 => (SHARE_WIDTH, SHARE_HEIGHT),
+        Resolution::P1440 => (2560, 1440),
         Resolution::Source => (3840, 2160),
     }
 }
@@ -1650,6 +2034,7 @@ impl Worker {
                 Effort::Light
             },
             hardware: HARDWARE.load(Ordering::Relaxed),
+            codec: quality.codec,
         };
         let (worker, reports) = Self::start(&job)?;
         Ok((worker, frames, reports))
@@ -1686,6 +2071,27 @@ impl Worker {
             frames: frames.path().context("the video frames file has no name")?,
             width: WATCH_WIDTH,
             height: WATCH_HEIGHT,
+            speakers,
+            deafened,
+            volume,
+        };
+        let (worker, reports) = Self::start(&job)?;
+        Ok((worker, frames, reports))
+    }
+
+    /// Starts watching a remote fork peer's E2EE P2P screen share.
+    pub fn watch_p2p(
+        session: &P2pWatchSession,
+        speakers: Option<String>,
+        deafened: bool,
+        volume: f32,
+    ) -> Result<(Self, Frames, mpsc::UnboundedReceiver<Report>)> {
+        let frames = Frames::create(P2P_WATCH_WIDTH, P2P_WATCH_HEIGHT)?;
+        let job = Job::WatchP2p {
+            session: session.clone(),
+            frames: frames.path().context("the video frames file has no name")?,
+            width: P2P_WATCH_WIDTH,
+            height: P2P_WATCH_HEIGHT,
             speakers,
             deafened,
             volume,
@@ -1736,6 +2142,11 @@ impl Worker {
     /// Hands the worker the server Discord started the stream on.
     pub fn send(&mut self, server: &StreamServer) -> Result<()> {
         self.control(&Control::Send(server.clone()))
+    }
+
+    /// Hands the worker a P2P screen-share session (zero Discord traffic).
+    pub fn send_p2p(&mut self, session: &P2pShareSession) -> Result<()> {
+        self.control(&Control::SendP2p(session.clone()))
     }
 
     /// Tells a sharing worker to share `source` in place of what it shares.
@@ -2146,13 +2557,16 @@ mod tests {
         let mut sink = Sink {
             writer: Writer::open(&frames.path().unwrap()).unwrap(),
             controls: received,
-            server: None,
+            target: None,
+            is_p2p: false,
+            p2p_max_bitrate: None,
             sound: StreamAudio::Off,
             audio_error: None,
             video: None,
             fps: 30,
             effort: Effort::Light,
             hardware: true,
+            codec: StreamCodec::Auto,
             started: Instant::now(),
             streaming: false,
             preview_due: None,
@@ -2181,13 +2595,16 @@ mod tests {
         let mut sink = Sink {
             writer: Writer::open(&frames.path().unwrap()).unwrap(),
             controls: received,
-            server: None,
+            target: None,
+            is_p2p: false,
+            p2p_max_bitrate: None,
             sound: StreamAudio::Off,
             audio_error: None,
             video: None,
             fps: 30,
             effort: Effort::Light,
             hardware: false,
+            codec: StreamCodec::Auto,
             started: Instant::now(),
             streaming: false,
             preview_due: None,
@@ -2267,13 +2684,16 @@ mod tests {
         let mut sink = Sink {
             writer: Writer::open(&frames.path().unwrap()).unwrap(),
             controls: received,
-            server: None,
+            target: None,
+            is_p2p: false,
+            p2p_max_bitrate: None,
             sound: StreamAudio::All,
             audio_error: None,
             video: None,
             fps: 30,
             effort: Effort::Light,
             hardware: false,
+            codec: StreamCodec::Auto,
             started: Instant::now(),
             streaming: false,
             preview_due: None,
@@ -2305,13 +2725,16 @@ mod tests {
         let mut sink = Sink {
             writer: Writer::open(&frames.path().unwrap()).unwrap(),
             controls: received,
-            server: None,
+            target: None,
+            is_p2p: false,
+            p2p_max_bitrate: None,
             sound: StreamAudio::Off,
             audio_error: None,
             video: None,
             fps: 30,
             effort: Effort::Light,
             hardware: false,
+            codec: StreamCodec::Auto,
             started: Instant::now(),
             streaming: false,
             preview_due: None,
@@ -2334,13 +2757,16 @@ mod tests {
         let mut sink = Sink {
             writer: Writer::open(&frames.path().unwrap()).unwrap(),
             controls: received,
-            server: None,
+            target: None,
+            is_p2p: false,
+            p2p_max_bitrate: None,
             sound: StreamAudio::Off,
             audio_error: None,
             video: None,
             fps: 30,
             effort: Effort::Light,
             hardware: false,
+            codec: StreamCodec::Auto,
             started: Instant::now(),
             streaming: false,
             preview_due: Some(Instant::now()),
@@ -2385,6 +2811,7 @@ mod tests {
             fps: 60,
             effort: Effort::Light,
             hardware: false,
+            codec: StreamCodec::Auto,
         };
         let (input, mut feed) = std::io::pipe().unwrap();
         writeln!(feed, "{}", serde_json::to_string(&job).unwrap()).unwrap();
@@ -2435,6 +2862,7 @@ mod tests {
             fps: 30,
             effort: Effort::Light,
             hardware: false,
+            codec: StreamCodec::Auto,
         };
         let (input, mut feed) = std::io::pipe().unwrap();
         writeln!(feed, "{}", serde_json::to_string(&job).unwrap()).unwrap();
@@ -2634,6 +3062,7 @@ mod tests {
                 fps: 30,
                 effort: Effort::Light,
                 hardware: false,
+                codec: StreamCodec::Auto,
             };
             let (input, mut feed) = std::io::pipe().unwrap();
             writeln!(feed, "{}", serde_json::to_string(&job).unwrap()).unwrap();
@@ -2692,6 +3121,7 @@ mod tests {
             fps: 30,
             effort: Effort::Light,
             hardware: false,
+            codec: StreamCodec::Auto,
         };
         let (input, mut feed) = std::io::pipe().unwrap();
         writeln!(feed, "{}", serde_json::to_string(&job).unwrap()).unwrap();
@@ -2728,6 +3158,7 @@ mod tests {
             fps: 1,
             effort: Effort::Light,
             hardware: false,
+            codec: StreamCodec::Auto,
         };
         let mut reports = Vec::new();
         let input = format!("{}\n", serde_json::to_string(&gone).unwrap());

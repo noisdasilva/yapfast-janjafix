@@ -17,8 +17,12 @@ use anyhow::Result;
 use tokio::sync::Notify;
 use yapfast_discord::{
     call_video::{CameraSender, VideoFrame},
+    rtp::{Codec, Orientation},
     stream_connection::{Frame, SEND_CODEC},
     voice::Call,
+};
+use yapfast_p2p::{
+    EncodedFrame, P2pCameraSender, P2pRoom, ReceivedCameraFrame, VideoCodec, VideoOrientation,
 };
 
 use crate::{
@@ -52,12 +56,59 @@ const LADDER: [(u8, u32); 9] = [
 /// The pixels all the cameras asked for share.
 const BUDGET: u32 = 1280 * 720;
 
+#[derive(Clone)]
+enum CameraOut {
+    Discord(Arc<CameraSender>),
+    P2p(P2pCameraSender),
+}
+
+impl CameraOut {
+    fn take_keyframe_request(&self) -> bool {
+        match self {
+            Self::Discord(sender) => sender.take_keyframe_request(),
+            Self::P2p(sender) => sender.take_keyframe_request(),
+        }
+    }
+
+    fn send(&self, frame: Frame) {
+        match self {
+            Self::Discord(sender) => sender.send(frame),
+            Self::P2p(sender) => sender.send(EncodedFrame {
+                data: frame.data.to_vec(),
+                codec: to_p2p_codec(frame.codec),
+                timestamp: frame.timestamp,
+                keyframe: frame.keyframe,
+                orientation: VideoOrientation::default(),
+            }),
+        }
+    }
+}
+
+fn to_p2p_codec(codec: Codec) -> VideoCodec {
+    match codec {
+        Codec::Vp8 => VideoCodec::Vp8,
+        Codec::H264 => VideoCodec::H264,
+        Codec::H265 => VideoCodec::H265,
+        Codec::Av1 => VideoCodec::Av1,
+    }
+}
+
+fn from_p2p_codec(codec: VideoCodec) -> Codec {
+    match codec {
+        VideoCodec::Vp8 => Codec::Vp8,
+        VideoCodec::H264 => Codec::H264,
+        VideoCodec::H265 => Codec::H265,
+        VideoCodec::Av1 => Codec::Av1,
+    }
+}
+
 /// This account's camera, filming into the call until dropped or stopped.
 pub(crate) struct Filming {
     /// What the self-view shows.
     pub feed: Feed,
     camera: Option<Camera>,
-    sender: Arc<CameraSender>,
+    sender: CameraOut,
+    bitrate: u32,
     /// The capture clock's start, the same across cameras.
     started: Instant,
 }
@@ -68,7 +119,23 @@ impl Filming {
         Self {
             feed: Feed::new(),
             camera: None,
-            sender: Arc::new(call.film(camera::WIDTH, camera::HEIGHT, camera::FPS)),
+            sender: CameraOut::Discord(Arc::new(call.film(
+                camera::WIDTH,
+                camera::HEIGHT,
+                camera::FPS,
+            ))),
+            bitrate: BITRATE,
+            started: Instant::now(),
+        }
+    }
+
+    /// Sends a camera exclusively over E2EE P2P without signaling Discord.
+    pub fn start_p2p(sender: P2pCameraSender, bitrate: u32) -> Self {
+        Self {
+            feed: Feed::new(),
+            camera: None,
+            sender: CameraOut::P2p(sender),
+            bitrate: bitrate.max(500),
             started: Instant::now(),
         }
     }
@@ -86,18 +153,25 @@ impl Filming {
         self.camera = Some(camera);
     }
 
-    /// Closes the camera, and tells the call it stopped.
-    pub fn stop(mut self, call: &mut Call) {
+    /// Closes the camera, and tells the call (or P2P room) it stopped.
+    pub fn stop(mut self, call: &mut Call, p2p: Option<&P2pRoom>) {
         self.camera = None;
         self.feed.release();
-        call.stop_filming();
+        match self.sender {
+            CameraOut::Discord(_) => call.stop_filming(),
+            CameraOut::P2p(_) => {
+                if let Some(room) = p2p {
+                    room.stop_camera();
+                }
+            }
+        }
     }
 
     /// Where a camera's pictures go: mirrored into the feed, and encoded
     /// into the call.
     fn sink(&self) -> camera::Sink {
         let mut view = self.feed.mirrored_sink();
-        let (sender, started) = (self.sender.clone(), self.started);
+        let (sender, bitrate, started) = (self.sender.clone(), self.bitrate, self.started);
         let mut encoder: Option<Encoder> = None;
         Box::new(move |picture: &I420<'_>| {
             view(picture);
@@ -112,7 +186,7 @@ impl Filming {
                     size.0,
                     size.1,
                     camera::FPS,
-                    BITRATE,
+                    bitrate,
                     Effort::Light,
                     false,
                 )
@@ -145,27 +219,74 @@ pub(crate) struct Watching {
     /// Told when any of their tiles comes into sight, goes, or changes size.
     pub shown: Arc<Notify>,
     asked: HashMap<u64, (u8, u32)>,
+    asked_p2p: Vec<u64>,
+    merged_tx: Option<std::sync::mpsc::SyncSender<VideoFrame>>,
 }
 
 impl Watching {
-    /// Decodes the call's camera frames on a thread of their own, until the
-    /// call ends.
-    pub fn start(frames: Option<Receiver<VideoFrame>>) -> Self {
+    /// Decodes the call's camera frames (both Discord and P2P) on a thread of
+    /// their own, until the call ends.
+    pub fn start(
+        frames: Option<Receiver<VideoFrame>>,
+        p2p_frames: Option<Receiver<ReceivedCameraFrame>>,
+    ) -> Self {
         let feeds = Arc::new(Mutex::new(HashMap::new()));
-        if let Some(frames) = frames {
-            let decoding = feeds.clone();
-            if let Err(error) = std::thread::Builder::new()
-                .name("yapfast-discord-video".into())
-                .spawn(move || decode(&frames, &decoding))
-            {
-                tracing::warn!(%error, "could not start decoding cameras");
-            }
+        let (merged_tx, merged_rx) = std::sync::mpsc::sync_channel::<VideoFrame>(32);
+        let decoding = feeds.clone();
+        if let Err(error) = std::thread::Builder::new()
+            .name("yapfast-discord-video".into())
+            .spawn(move || decode(&merged_rx, &decoding))
+        {
+            tracing::warn!(%error, "could not start decoding cameras");
         }
-        Self {
+        if let Some(frames) = frames {
+            let tx = merged_tx.clone();
+            let _ = std::thread::Builder::new()
+                .name("yapfast-discord-video-fwd".into())
+                .spawn(move || {
+                    while let Ok(frame) = frames.recv() {
+                        if tx.try_send(frame).is_err() {
+                            continue;
+                        }
+                    }
+                });
+        }
+        let mut watching = Self {
             feeds,
             shown: Arc::new(Notify::new()),
             asked: HashMap::new(),
+            asked_p2p: Vec::new(),
+            merged_tx: Some(merged_tx),
+        };
+        if let Some(p2p_frames) = p2p_frames {
+            watching.attach_p2p(p2p_frames);
         }
+        watching
+    }
+
+    /// Attaches a new P2P camera frame receiver (e.g., after moving channels).
+    pub fn attach_p2p(&mut self, p2p_frames: Receiver<ReceivedCameraFrame>) {
+        let Some(tx) = self.merged_tx.clone() else {
+            return;
+        };
+        self.asked_p2p.clear();
+        let _ = std::thread::Builder::new()
+            .name("yapfast-p2p-video-fwd".into())
+            .spawn(move || {
+                while let Ok(received) = p2p_frames.recv() {
+                    let frame = VideoFrame {
+                        user: received.user,
+                        codec: from_p2p_codec(received.frame.codec),
+                        data: received.frame.data,
+                        keyframe: received.frame.keyframe,
+                        orientation: Orientation {
+                            turns: received.frame.orientation.turns,
+                            flip: received.frame.orientation.flip,
+                        },
+                    };
+                    let _ = tx.try_send(frame);
+                }
+            });
     }
 
     /// Keeps a feed for each of `filming`, and lets go of the others'.
@@ -190,14 +311,29 @@ impl Watching {
         lock(&self.feeds).get(&user).cloned()
     }
 
-    /// Asks the call for each camera in sight as Discord's desktop app
-    /// does, with `others` in the call besides this account, and for none
+    /// Asks Discord and/or the P2P room for each camera in sight, and for none
     /// out of sight, when that changed.
-    pub fn ask(&mut self, call: &mut Call, others: usize) {
-        let wants = wants(&lock(&self.feeds), others);
-        if wants != self.asked {
-            self.asked.clone_from(&wants);
-            call.want_video(wants);
+    pub fn ask(&mut self, call: &mut Call, others: usize, p2p: Option<&P2pRoom>) {
+        let all_wants = wants(&lock(&self.feeds), others);
+        let mut discord_wants = HashMap::new();
+        let mut p2p_wants = Vec::new();
+        for (user, spec) in all_wants {
+            if p2p.is_some_and(|room| room.is_filming(&user.to_string())) {
+                p2p_wants.push(user);
+            } else {
+                discord_wants.insert(user, spec);
+            }
+        }
+        p2p_wants.sort_unstable();
+        if discord_wants != self.asked {
+            self.asked.clone_from(&discord_wants);
+            call.want_video(discord_wants);
+        }
+        if p2p_wants != self.asked_p2p {
+            self.asked_p2p.clone_from(&p2p_wants);
+            if let Some(room) = p2p {
+                room.want_cameras(p2p_wants);
+            }
         }
     }
 }

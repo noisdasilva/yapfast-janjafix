@@ -605,7 +605,21 @@ fn room_row(
                     })
                     .collect()
             } else {
-                room.people.clone()
+                let mut people = room.people.clone();
+                if state.voice.active() && state.voice.room.as_deref() == Some(room.id.as_str()) {
+                    for listed in &mut people {
+                        if let Some(live) = state
+                            .voice
+                            .participants
+                            .iter()
+                            .find(|person| person.person == listed.id)
+                        {
+                            listed.streaming |= live.streaming;
+                            listed.video |= live.video.is_some();
+                        }
+                    }
+                }
+                people
             }
         } else {
             Vec::new()

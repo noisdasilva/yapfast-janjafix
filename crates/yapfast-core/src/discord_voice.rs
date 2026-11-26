@@ -10,6 +10,7 @@ use yapfast_discord::{
     stream::{self, StreamServer},
     voice::{Call as DiscordCall, MOVE_GRACE, live_microphone},
 };
+use yapfast_p2p::{P2pConfig, P2pRoom, RoomSnapshot};
 
 use crate::{
     camera::{self, Opening},
@@ -203,11 +204,14 @@ async fn rung(ringing: &mut Ringing) -> Result<bool> {
     }
 }
 
-/// Watching someone's stream: Discord's answer, then a worker showing it.
+/// Watching someone's stream: Discord's answer or a direct P2P session, then a
+/// worker showing it.
 struct Watch {
     key: String,
     /// Whose stream it is, by Discord user id.
     user: String,
+    /// True when watching via fork-exclusive P2P (never signaled to Discord).
+    p2p: bool,
     opening: Starting,
     worker: Option<(Worker, mpsc::UnboundedReceiver<Report>)>,
 }
@@ -260,9 +264,38 @@ impl Watch {
         Self {
             key,
             user: user.to_owned(),
+            p2p: false,
             opening: Some(Box::pin(async move { discord.watch(&asked).await })),
             worker: None,
         }
+    }
+
+    /// Starts watching a remote fork peer's E2EE P2P screen share without
+    /// touching Discord's gateway or media servers.
+    fn start_p2p(room: &P2pRoom, user: &str, state: &mut State) -> Result<Self> {
+        let name = state
+            .participants
+            .iter()
+            .find(|person| person.id == user)
+            .map_or_else(|| "Someone".into(), |person| person.user.clone());
+        let volume = crate::volume::heard(crate::volume::Kind::Stream, user);
+        let session = room.watch_session(user.to_owned());
+        let (worker, frames, reports) =
+            Worker::watch_p2p(&session, state.speaker.clone(), state.deafened, volume)?;
+        state.watching = Some(Box::new(Watching {
+            user: user.to_owned(),
+            name,
+            opening: true,
+            frames: Some(Arc::new(frames)),
+            viewers: room.viewers_of(user),
+        }));
+        Ok(Self {
+            key: String::new(),
+            user: user.to_owned(),
+            p2p: true,
+            opening: None,
+            worker: Some((worker, reports)),
+        })
     }
 
     /// Shows the stream from `server`, in place of a worker showing it from
@@ -279,11 +312,22 @@ impl Watch {
         Ok(())
     }
 
-    /// Stops watching on Discord, and the worker with it.
+    /// Stops watching on Discord (unless P2P), and the worker with it.
     fn stop(self, discord: &Discord, state: &mut State) {
-        discord.end_stream(&self.key);
+        if !self.p2p {
+            discord.end_stream(&self.key);
+        }
         drop(self.worker);
         state.watching = None;
+    }
+}
+
+async fn p2p_changed(
+    snapshots: &mut Option<watch::Receiver<RoomSnapshot>>,
+) -> std::result::Result<(), watch::error::RecvError> {
+    match snapshots.as_mut() {
+        Some(rx) => rx.changed().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -409,7 +453,22 @@ pub(crate) async fn call(
     let microphone_thread = discord_audio::MicrophoneThread::default();
     let mut filming: Option<Filming> = None;
     let mut opening: Opening = None;
-    let mut cameras = Cameras::start(call.video_frames());
+    let data_dir = remembered.and_then(Path::parent);
+    let p2p_config = P2pConfig::load(data_dir);
+    let p2p_identity_path = P2pConfig::default_identity_path(data_dir);
+    let mut p2p: Option<P2pRoom> = p2p_config.enabled.then(|| {
+        P2pRoom::connect(
+            p2p_config.clone(),
+            channel.clone(),
+            me.clone(),
+            p2p_identity_path.clone(),
+        )
+    });
+    let mut p2p_snapshots = p2p.as_ref().map(P2pRoom::snapshots);
+    let mut cameras = Cameras::start(
+        call.video_frames(),
+        p2p.as_mut().and_then(P2pRoom::take_camera_frames),
+    );
     let mut share: Option<Share> = None;
     let mut starting: Starting = None;
     let mut watch: Option<Watch> = None;
@@ -509,10 +568,39 @@ pub(crate) async fn call(
                 talking,
                 filming.as_ref().map(|filming| &filming.feed),
                 &cameras,
+                p2p.as_ref(),
             );
-            cameras.ask(&mut call, participants.iter().filter(|person| !person.local).count());
+            cameras.ask(
+                &mut call,
+                participants.iter().filter(|person| !person.local).count(),
+                p2p.as_ref(),
+            );
+            let mut state_changed = false;
             if participants != state.participants {
                 state.participants = participants;
+                state_changed = true;
+            }
+            if let Some(room) = p2p.as_ref() {
+                if share.as_ref().is_some_and(|going| going.key.is_none())
+                    && let Some(sharing) = state.sharing.as_mut()
+                {
+                    let viewers = room.viewers_of(&me);
+                    if sharing.viewers != viewers {
+                        sharing.viewers = viewers;
+                        state_changed = true;
+                    }
+                }
+                if watch.as_ref().is_some_and(|watching| watching.p2p)
+                    && let Some(watching) = state.watching.as_mut()
+                {
+                    let viewers = room.viewers_of(&watching.user);
+                    if watching.viewers != viewers {
+                        watching.viewers = viewers;
+                        state_changed = true;
+                    }
+                }
+            }
+            if state_changed {
                 snapshots.send_replace(state.clone());
             }
             if let Some(groups) = soundboard.groups(&discord_states.borrow(), &me, guild, &channel) {
@@ -648,7 +736,14 @@ pub(crate) async fn call(
                         }
                         Some(Command::Video(true)) => {
                             if filming.is_none() {
-                                let started = filming.insert(Filming::start(&mut call));
+                                let started = if let Some(room) = p2p.as_ref() {
+                                    filming.insert(Filming::start_p2p(
+                                        room.start_camera(),
+                                        room.config().camera_bitrate_kbps,
+                                    ))
+                                } else {
+                                    filming.insert(Filming::start(&mut call))
+                                };
                                 opening = Some(Box::pin(started.open(state.camera.as_deref())));
                                 state.camera_phase = CameraPhase::Starting;
                                 state.error = None;
@@ -657,7 +752,7 @@ pub(crate) async fn call(
                         Some(Command::Video(false)) => {
                             opening = None;
                             if let Some(stopped) = filming.take() {
-                                stopped.stop(&mut call);
+                                stopped.stop(&mut call, p2p.as_ref());
                                 crate::voice::trim_after_call();
                             }
                             state.camera_phase = CameraPhase::Off;
@@ -707,7 +802,14 @@ pub(crate) async fn call(
                                     stopped.stop(discord, state);
                                 }
                                 state.error = None;
-                                watch = Some(Watch::start(discord, guild, &channel, &user, state));
+                                if let Some(room) = p2p.as_ref().filter(|room| room.is_streaming(&user)) {
+                                    match Watch::start_p2p(room, &user, state) {
+                                        Ok(started) => watch = Some(started),
+                                        Err(error) => state.error = Some(format!("{error:#}")),
+                                    }
+                                } else {
+                                    watch = Some(Watch::start(discord, guild, &channel, &user, state));
+                                }
                             }
                         }
                         Some(Command::StopWatching) => {
@@ -755,7 +857,13 @@ pub(crate) async fn call(
                         }
                         Some(Command::LeaveStale) => {}
                     }
-                    discord.set_self(guild, &channel, state.muted, state.deafened, state.camera_phase == CameraPhase::On);
+                    discord.set_self(
+                        guild,
+                        &channel,
+                        state.muted,
+                        state.deafened,
+                        p2p.is_none() && state.camera_phase == CameraPhase::On,
+                    );
                     snapshots.send_replace(state.clone());
                 }
                 result = camera::opened(&mut opening) => {
@@ -768,13 +876,19 @@ pub(crate) async fn call(
                         (Ok(_), None) => {}
                         (Err(error), _) => {
                             if let Some(stopped) = filming.take() {
-                                stopped.stop(&mut call);
+                                stopped.stop(&mut call, p2p.as_ref());
                             }
                             state.camera_phase = CameraPhase::Off;
                             state.error = Some(error.to_string());
                         }
                     }
-                    discord.set_self(guild, &channel, state.muted, state.deafened, state.camera_phase == CameraPhase::On);
+                    discord.set_self(
+                        guild,
+                        &channel,
+                        state.muted,
+                        state.deafened,
+                        p2p.is_none() && state.camera_phase == CameraPhase::On,
+                    );
                     snapshots.send_replace(state.clone());
                 }
                 report = next_report(&mut share) => {
@@ -790,11 +904,27 @@ pub(crate) async fn call(
                                 && sharing.phase == SharePhase::Choosing
                             {
                                 sharing.phase = SharePhase::Starting;
-                                if let Some(going) = share.as_mut() {
-                                    going.key = Some(stream::key(guild, &channel, &me));
+                                if let Some(room) = p2p.as_ref() {
+                                    let mut session = room.share_session();
+                                    if let Some(kbps) = state.quality.bitrate_kbps {
+                                        session.config.max_bitrate_720p_kbps = kbps;
+                                        session.config.max_bitrate_kbps = kbps;
+                                        session.config.max_bitrate_uhd_kbps = kbps;
+                                    }
+                                    if let Some(going) = share.as_mut()
+                                        && let Err(error) = going.worker.send_p2p(&session)
+                                        && let Some(stopped) = share.take()
+                                    {
+                                        stopped.stop(discord, state);
+                                        state.error = Some(error.to_string());
+                                    }
+                                } else {
+                                    if let Some(going) = share.as_mut() {
+                                        going.key = Some(stream::key(guild, &channel, &me));
+                                    }
+                                    let (discord, guild, channel) = (discord.clone(), guild.to_owned(), channel.clone());
+                                    starting = Some(Box::pin(async move { discord.go_live(&guild, &channel).await }));
                                 }
-                                let (discord, guild, channel) = (discord.clone(), guild.to_owned(), channel.clone());
-                                starting = Some(Box::pin(async move { discord.go_live(&guild, &channel).await }));
                             }
                         }
                         Some(Report::Streaming) => {
@@ -1011,6 +1141,29 @@ pub(crate) async fn call(
                     Live::VoiceChannel { guild: moved, channel: to } if moved == guild && to != channel => {
                         channel = to;
                         moved_to(state, &discord_states.borrow(), guild, &channel);
+                        if p2p.is_some() {
+                            if let Some(stopped) = share.take() {
+                                stopped.stop(discord, state);
+                            }
+                            if let Some(stopped) = watch.take() {
+                                stopped.stop(discord, state);
+                            }
+                            if let Some(stopped) = filming.take() {
+                                stopped.stop(&mut call, p2p.as_ref());
+                                state.camera_phase = CameraPhase::Off;
+                            }
+                            let mut next_room = P2pRoom::connect(
+                                p2p_config.clone(),
+                                channel.clone(),
+                                me.clone(),
+                                p2p_identity_path.clone(),
+                            );
+                            if let Some(rx) = next_room.take_camera_frames() {
+                                cameras.attach_p2p(rx);
+                            }
+                            p2p_snapshots = Some(next_room.snapshots());
+                            p2p = Some(next_room);
+                        }
                         snapshots.send_replace(state.clone());
                     }
                     // Discord moved the call to another voice server: the
@@ -1079,6 +1232,7 @@ pub(crate) async fn call(
                     }
                 }
                 () = cameras.shown.notified() => {}
+                Ok(()) = p2p_changed(&mut p2p_snapshots) => {}
                 _ = ticks.tick() => {}
             }
         }
@@ -1098,8 +1252,9 @@ pub(crate) async fn call(
     drop(capture);
     drop(opening);
     if let Some(stopped) = filming.take() {
-        stopped.stop(&mut call);
+        stopped.stop(&mut call, p2p.as_ref());
     }
+    drop(p2p);
     drop(cameras);
     hearing.set_output(None);
     call.leave();
@@ -1172,13 +1327,21 @@ fn discord_participants(
     talking: bool,
     own: Option<&crate::picture::Feed>,
     cameras: &Cameras,
+    p2p: Option<&P2pRoom>,
 ) -> Vec<Participant> {
     let members = snapshot.voice.get(channel).into_iter().flatten();
-    let filming: Vec<u64> = members
+    let mut filming: Vec<u64> = members
         .clone()
         .filter(|member| member.video && member.user_id != me)
         .filter_map(|member| member.user_id.parse().ok())
         .collect();
+    if let Some(room) = p2p {
+        for user in room.filming_users() {
+            if !filming.contains(&user) {
+                filming.push(user);
+            }
+        }
+    }
     cameras.film(&filming);
     let mut participants: Vec<Participant> = members
         .map(|member| {
@@ -1229,7 +1392,8 @@ fn discord_participants(
                         && state
                             .sharing
                             .as_ref()
-                            .is_some_and(|sharing| sharing.phase == SharePhase::Live)),
+                            .is_some_and(|sharing| sharing.phase == SharePhase::Live))
+                    || (!local && p2p.is_some_and(|room| room.is_streaming(&member.user_id))),
                 video,
             }
         })

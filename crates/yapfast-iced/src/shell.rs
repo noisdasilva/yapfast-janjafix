@@ -249,6 +249,7 @@ impl App {
                 // place it goes back to stands.
                 if self.shell.window == Some(id)
                     && !self.shell.full_screen
+                    && self.call.screen.is_none()
                     && let Some(at) = at
                 {
                     self.shell.position = Some(at);
@@ -357,6 +358,7 @@ impl App {
         let frame = self.shell.frame;
         if self.shell.window.is_none()
             || self.shell.full_screen
+            || self.call.screen.is_some()
             || frame.width < MIN_SIZE.width
             || frame.height < MIN_SIZE.height
         {
@@ -701,6 +703,9 @@ impl App {
         // so: the next one opens as a window, the call in its place.
         self.call.full = false;
         self.shell.full_screen = false;
+        if std::mem::take(&mut self.call.screen_maximized) {
+            self.shell.maximized = true;
+        }
         crate::call::popups::close_popup(self);
         self.call.details.pointed = false;
         self.profiles.card = None;

@@ -106,6 +106,10 @@ pub struct Call {
     /// whether the desktop had it so already, in which case leaving keeps
     /// it so.
     pub screen: Option<(iced::window::Id, bool)>,
+    /// Whether the window was maximized before the large tile put it full
+    /// screen on Windows, so leaving restores the maximized state after
+    /// clearing `WS_MAXIMIZE` for borderless fullscreen.
+    pub screen_maximized: bool,
 }
 
 /// The corner picture's grip held: where the pointer took it, and how wide
@@ -513,15 +517,28 @@ pub fn fit_screen(app: &mut App) -> Task<Message> {
             let already = app.shell.full_screen;
             app.call.screen = Some((id, already));
             if already {
+                app.call.screen_maximized = false;
                 Task::none()
+            } else if cfg!(windows) {
+                // On Windows, winit's WM_NCCALCSIZE clamps an undecorated
+                // window to the monitor's work area whenever WS_MAXIMIZE is
+                // set, even in borderless fullscreen, leaving a taskbar-sized
+                // unpainted bar at the bottom. Un-maximize first so fullscreen
+                // fills the entire monitor, and restore maximized on exit.
+                app.call.screen_maximized = app.shell.maximized;
+                window::maximize(id, false).chain(window::set_mode(id, window::Mode::Fullscreen))
             } else {
+                app.call.screen_maximized = false;
                 window::set_mode(id, window::Mode::Fullscreen)
             }
         }
         (Some((made, already)), None) => {
             app.call.screen = None;
+            let restore_maximized = std::mem::take(&mut app.call.screen_maximized);
             if already || window != Some(made) {
                 Task::none()
+            } else if restore_maximized {
+                window::set_mode(made, window::Mode::Windowed).chain(window::maximize(made, true))
             } else {
                 window::set_mode(made, window::Mode::Windowed)
             }

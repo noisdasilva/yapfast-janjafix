@@ -1,0 +1,227 @@
+name: Build Fork (Windows & Linux)
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: "Git ref or commit SHA to build"
+        required: false
+        type: string
+        default: ""
+      signaling_url:
+        description: "Optional signaling URL override (leave empty for Cloudflare Worker default)"
+        required: false
+        type: string
+        default: ""
+  workflow_dispatch:
+    inputs:
+      signaling_url:
+        description: "Optional signaling URL override (leave empty for Cloudflare Worker default)"
+        required: false
+        default: ""
+  push:
+    branches: [main]
+    paths-ignore:
+      - "README.md"
+      - "docs/**"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-fork-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows:
+    name: Build yapfast.exe (Windows x64)
+    runs-on: windows-latest
+    timeout-minutes: 75
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Setup MSVC Developer Environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Install Rust toolchain (from rust-toolchain.toml)
+        shell: pwsh
+        run: |
+          $channel = (Select-String -Path rust-toolchain.toml -Pattern 'channel\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          Write-Host "Installing Rust $channel (x86_64-pc-windows-msvc)..."
+          rustup toolchain install "$channel-x86_64-pc-windows-msvc" --profile minimal --no-self-update
+          rustup default "$channel-x86_64-pc-windows-msvc"
+          rustc -Vv
+
+      - name: Install NASM and verify LLVM/Clang
+        shell: pwsh
+        run: |
+          choco install nasm -y --no-progress
+          $vsLlvm = Get-ChildItem "C:\Program Files\Microsoft Visual Studio\*\*\VC\Tools\Llvm\x64\bin\clang-cl.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($vsLlvm) {
+            $llvmDir = $vsLlvm.DirectoryName
+          } else {
+            if (-not (Test-Path "C:\Program Files\LLVM\bin\clang-cl.exe")) {
+              choco install llvm -y --no-progress
+            }
+            $llvmDir = "C:\Program Files\LLVM\bin"
+          }
+          $libclangDir = if (Test-Path "$llvmDir\libclang.dll") { $llvmDir } else { "C:\Program Files\LLVM\bin" }
+          echo "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          echo $llvmDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          echo "LIBCLANG_PATH=$libclangDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          echo "CXXFLAGS=/D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $env:Path = "C:\Program Files\NASM;$llvmDir;$env:Path"
+          nasm -v
+          clang-cl --version
+          Test-Path "$libclangDir\libclang.dll"
+
+      - name: Cache Cargo & compiled dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: win-msvc-${{ hashFiles('rust-toolchain.toml') }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Run yapfast-p2p tests
+        shell: pwsh
+        run: cargo test -p yapfast-p2p
+
+      - name: Build release yapfast.exe
+        shell: pwsh
+        env:
+          # Optional: set YAPFAST_P2P_DEFAULT_SECRET in repo Secrets to override the fork secret.
+          YAPFAST_P2P_DEFAULT_SECRET: ${{ secrets.YAPFAST_P2P_DEFAULT_SECRET }}
+          YAPFAST_P2P_DEFAULT_SIGNALING: ${{ inputs.signaling_url || secrets.YAPFAST_P2P_DEFAULT_SIGNALING }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:YAPFAST_P2P_DEFAULT_SECRET)) { Remove-Item Env:YAPFAST_P2P_DEFAULT_SECRET -ErrorAction SilentlyContinue }
+          if ([string]::IsNullOrWhiteSpace($env:YAPFAST_P2P_DEFAULT_SIGNALING)) { Remove-Item Env:YAPFAST_P2P_DEFAULT_SIGNALING -ErrorAction SilentlyContinue }
+          cargo build --release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target\release\yapfast.exe dist\yapfast.exe
+          Get-Item dist\yapfast.exe | Select-Object Name, Length
+
+      - name: Upload yapfast.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: yapfast-windows-x64
+          path: dist/yapfast.exe
+          retention-days: 30
+
+  build-linux:
+    name: Build yapfast (Linux x64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Install Rust toolchain (from rust-toolchain.toml)
+        run: |
+          CHANNEL=$(sed -n 's/^channel *= *"\([^"]*\)"/\1/p' rust-toolchain.toml)
+          echo "Installing Rust $CHANNEL (x86_64-unknown-linux-gnu)..."
+          rustup toolchain install "$CHANNEL" --profile minimal --no-self-update
+          rustup default "$CHANNEL"
+          rustc -Vv
+
+      - name: Install Linux native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang libclang-dev pkg-config nasm protobuf-compiler \
+            libasound2-dev libpulse-dev \
+            libfontconfig1-dev libfreetype6-dev libglib2.0-dev libxkbcommon-dev \
+            libxkbcommon-x11-dev libssl-dev libwayland-dev libgl1-mesa-dev \
+            libx11-dev libxcursor-dev libxi-dev libxrandr-dev libxcb1-dev \
+            libpipewire-0.3-dev libdrm-dev libgbm-dev libxfixes-dev \
+            libxdamage-dev libxcomposite-dev libxext-dev
+
+      - name: Cache Cargo & compiled dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-x64-${{ hashFiles('rust-toolchain.toml') }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Run yapfast-p2p tests
+        run: cargo test -p yapfast-p2p
+
+      - name: Build release yapfast (Linux)
+        env:
+          YAPFAST_P2P_DEFAULT_SECRET: ${{ secrets.YAPFAST_P2P_DEFAULT_SECRET }}
+          YAPFAST_P2P_DEFAULT_SIGNALING: ${{ inputs.signaling_url || secrets.YAPFAST_P2P_DEFAULT_SIGNALING }}
+        run: |
+          [ -n "${YAPFAST_P2P_DEFAULT_SECRET:-}" ] || unset YAPFAST_P2P_DEFAULT_SECRET
+          [ -n "${YAPFAST_P2P_DEFAULT_SIGNALING:-}" ] || unset YAPFAST_P2P_DEFAULT_SIGNALING
+          cargo build --release
+          mkdir -p dist
+          cp target/release/yapfast dist/yapfast
+          chmod +x dist/yapfast
+          ls -lh dist/yapfast
+
+      - name: Upload yapfast Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: yapfast-linux-x64
+          path: dist/yapfast
+          retention-days: 30
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-linux]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout Cargo.toml for version
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          sparse-checkout: |
+            Cargo.toml
+
+      - name: Download Windows & Linux artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Package release assets
+        id: pkg
+        run: |
+          mkdir -p release
+          cp artifacts/yapfast-windows-x64/yapfast.exe release/yapfast-windows-x64.exe
+          chmod +x artifacts/yapfast-linux-x64/yapfast
+          tar -czf release/yapfast-linux-x64.tar.gz -C artifacts/yapfast-linux-x64 yapfast
+          (cd release && sha256sum yapfast-windows-x64.exe yapfast-linux-x64.tar.gz > SHA256SUMS.txt)
+          ls -lh release
+
+          BASE_VER=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          COMMIT=$(git rev-parse HEAD)
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          TAG="v${BASE_VER}-p2p.$(date -u +%Y%m%d).${GITHUB_RUN_NUMBER}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$SHORT_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.pkg.outputs.tag }}"
+          COMMIT="${{ steps.pkg.outputs.commit }}"
+          SHORT_SHA="${{ steps.pkg.outputs.short_sha }}"
+          gh release create "$TAG" \
+            release/yapfast-windows-x64.exe \
+            release/yapfast-linux-x64.tar.gz \
+            release/SHA256SUMS.txt \
+            --target "$COMMIT" \
+            --latest \
+            --title "Yapfast P2P $TAG ($SHORT_SHA)" \
+            --notes "Build automática para Windows e Linux a partir do commit \`$SHORT_SHA\`."

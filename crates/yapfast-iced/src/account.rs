@@ -511,13 +511,13 @@ pub fn view<'a>(ctx: crate::ctx::Ctx<'a>) -> Element<'a, Message> {
         if crate::theme_chrome::hides(ctx, yapfast_core::themes::chrome::Hide::AccountAvatar) {
             14.0
         } else {
-            50.0
+            51.0
         };
     let card = row![
         container(face)
             .width(face_width)
             .padding(Padding {
-                left: 8.0,
+                left: 5.0,
                 ..Padding::ZERO
             })
             .align_y(Alignment::Center),
@@ -577,28 +577,28 @@ fn ring_and_dot<'a>(
     account: &Account,
     face: Element<'a, Message>,
 ) -> Element<'a, Message> {
-    use iced::widget::{Space, pin, stack};
+    use iced::widget::pin;
     let theme = ctx.look.theme;
-    let mut layers = stack![face];
-    if account.speaking {
-        let ring = theme.live;
-        let side = AVATAR + 6.0;
-        layers = layers.push_under(
-            pin(container(Space::new())
-                .width(side)
-                .height(side)
-                .style(move |_| iced::widget::container::Style {
-                    border: iced::Border {
-                        color: ring,
-                        width: 2.0,
-                        radius: (side / 2.0).into(),
-                    },
-                    ..Default::default()
-                }))
-            .x(-3.0)
-            .y(-3.0),
-        );
-    }
+    let side = AVATAR + 6.0;
+    let ring = if account.speaking {
+        theme.live
+    } else {
+        iced::Color::TRANSPARENT
+    };
+    let ringed = container(face)
+        .width(side)
+        .height(side)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .style(move |_| iced::widget::container::Style {
+            border: iced::Border {
+                color: ring,
+                width: 2.0,
+                radius: (side / 2.0).into(),
+            },
+            ..Default::default()
+        });
+    let mut layers = stack![ringed];
     if account.presence.is_none() {
         let ink = match account.dot {
             Dot::Preview => theme.accent,
@@ -616,9 +616,9 @@ fn ring_and_dot<'a>(
         .height(14)
         .center(14)
         .style(move |_| rounded(ground, 7));
-        layers = layers.push(pin(dot).x(27.0).y(27.0));
+        layers = layers.push(pin(dot).x(30.0).y(30.0));
     }
-    layers.width(AVATAR).height(AVATAR).into()
+    layers.width(side).height(side).into()
 }
 
 /// An icon button of the card's, 32 px, its glyph in `ink`; greyed

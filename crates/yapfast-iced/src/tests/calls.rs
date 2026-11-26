@@ -1194,6 +1194,27 @@ fn the_large_tile_full_screen_puts_the_window_full_screen() {
     let _ = app.update(Message::Call(Event::Leave));
     assert!(!crate::call::stage::full_shown(&app));
     assert_eq!(app.call.screen, None);
+    assert!(!app.call.screen_maximized);
+}
+
+#[test]
+fn maximized_window_entering_tile_full_screen_remembers_maximize_on_windows() {
+    use crate::app::Message;
+    let (mut app, _folder, _) = in_call();
+    let id = app.shell.window.expect("a window");
+    app.shell.maximized = true;
+    let _ = app.update(Message::Call(Event::Focus(Some(0))));
+    let _ = app.update(Message::Call(Event::Full(true)));
+    assert_eq!(app.call.screen, Some((id, false)));
+    assert_eq!(app.call.screen_maximized, cfg!(windows));
+    // Closing the window while full screen restores the maximized flag for
+    // the next window.
+    app.shell.maximized = false;
+    app.shell.full_screen = true;
+    let _ = app.update(Message::Shell(crate::shell::Event::Closed(id)));
+    assert_eq!(app.call.screen, None);
+    assert!(!app.call.screen_maximized);
+    assert_eq!(app.shell.maximized, cfg!(windows));
 }
 
 #[test]

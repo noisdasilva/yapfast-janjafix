@@ -1,0 +1,201 @@
+name: Daily Upstream Sync (yapfast/yapfast)
+
+on:
+  schedule:
+    # Runs every day at 06:00 UTC (03:00 BRT).
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Merge upstream yapfast/yapfast
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      updated: ${{ steps.merge.outputs.updated }}
+      upstream_sha: ${{ steps.merge.outputs.upstream_sha }}
+      new_sha: ${{ steps.merge.outputs.new_sha }}
+
+    steps:
+      - name: Checkout fork main (full history)
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Fetch upstream yapfast/yapfast
+        id: fetch
+        run: |
+          git remote add upstream https://github.com/yapfast/yapfast.git
+          git fetch upstream main
+          UPSTREAM_SHA=$(git rev-parse --short upstream/main)
+          echo "upstream_sha=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "Already up to date with upstream/main ($UPSTREAM_SHA)."
+            echo "needs_merge=false" >> "$GITHUB_OUTPUT"
+          else
+            COUNT=$(git rev-list --count HEAD..upstream/main)
+            echo "Found $COUNT new upstream commit(s) up to $UPSTREAM_SHA."
+            echo "needs_merge=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Merge upstream into main (no commit yet)
+        id: premerge
+        if: steps.fetch.outputs.needs_merge == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          set +e
+          git merge --no-commit --no-ff upstream/main
+          MERGE_EXIT=$?
+          set -e
+
+          if [ "$MERGE_EXIT" -ne 0 ] && [ ! -f .git/MERGE_HEAD ]; then
+            echo "git merge failed before starting merge (exit $MERGE_EXIT)"
+            exit "$MERGE_EXIT"
+          fi
+
+          # Keep this fork's .github/workflows intact so upstream CI doesn't
+          # run here and GITHUB_TOKEN never hits workflow-scope push blocks.
+          git checkout HEAD -- .github/workflows 2>/dev/null || true
+          git rm -f --ignore-unmatch .github/workflows/ci.yml .github/workflows/nightly.yml 2>/dev/null || true
+          for wf in $(git diff --name-only --diff-filter=A HEAD -- .github/workflows 2>/dev/null || true); do
+            git rm -f "$wf"
+          done
+          for wf in $(git status --porcelain .github/workflows | awk '$1=="DU" || $1=="UD" || $1=="UA" || $1=="AU" {print $2}'); do
+            if git cat-file -e "HEAD:$wf" 2>/dev/null; then
+              git checkout HEAD -- "$wf"
+              git add "$wf"
+            else
+              git rm -f "$wf"
+            fi
+          done
+
+          # Keep this fork's README.md intact if upstream edits its README.
+          if git diff --name-only --diff-filter=U | grep -qx 'README.md'; then
+            git checkout --ours README.md
+            git add README.md
+          fi
+
+          # Remember if Cargo.lock needs regeneration after Rust toolchain setup.
+          if git diff --name-only --diff-filter=U | grep -qx 'Cargo.lock'; then
+            echo "regen_lock=true" >> "$GITHUB_OUTPUT"
+            git checkout --theirs Cargo.lock
+            git add Cargo.lock
+          else
+            echo "regen_lock=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          CONFLICTS=$(git diff --name-only --diff-filter=U || true)
+          if [ -n "$CONFLICTS" ]; then
+            echo "has_conflicts=true" >> "$GITHUB_OUTPUT"
+            {
+              echo "conflicts<<EOF"
+              echo "$CONFLICTS"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+            git merge --abort || true
+          else
+            echo "has_conflicts=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Open issue on merge conflict
+        if: steps.fetch.outputs.needs_merge == 'true' && steps.premerge.outputs.has_conflicts == 'true'
+        uses: actions/github-script@v7
+        env:
+          UPSTREAM_SHA: ${{ steps.fetch.outputs.upstream_sha }}
+          CONFLICTS: ${{ steps.premerge.outputs.conflicts }}
+        with:
+          script: |
+            const sha = process.env.UPSTREAM_SHA;
+            const conflicts = process.env.CONFLICTS.trim().split('\n').filter(Boolean);
+            const title = `Upstream sync conflict (yapfast@${sha})`;
+            const body = [
+              `Daily auto-sync with \`yapfast/yapfast@main\` (\`${sha}\`) hit merge conflicts and was aborted cleanly without touching \`main\`.`,
+              '',
+              '### Conflicting files',
+              ...conflicts.map((f) => `- \`${f}\``),
+              '',
+              '### How to resolve locally',
+              '```bash',
+              'git fetch upstream main',
+              'git merge upstream/main',
+              '# resolve conflicts, then push to origin main',
+              '```',
+            ].join('\n');
+
+            const existing = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              per_page: 30,
+            });
+            const match = existing.data.find((i) => i.title.startsWith('Upstream sync conflict'));
+            if (match) {
+              await github.rest.issues.update({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: match.number,
+                title,
+                body,
+              });
+            } else {
+              await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title,
+                body,
+              });
+            }
+            core.setFailed(`Merge conflicts with upstream/main (${sha}): ${conflicts.join(', ')}`);
+
+      - name: Install Rust toolchain (from merged rust-toolchain.toml)
+        if: steps.fetch.outputs.needs_merge == 'true' && steps.premerge.outputs.has_conflicts == 'false'
+        run: |
+          CHANNEL=$(sed -n 's/^channel *= *"\([^"]*\)"/\1/p' rust-toolchain.toml)
+          echo "Installing Rust $CHANNEL..."
+          rustup toolchain install "$CHANNEL" --profile minimal --no-self-update
+          rustup default "$CHANNEL"
+          rustc -Vv
+
+      - name: Refresh Cargo.lock and test yapfast-p2p
+        if: steps.fetch.outputs.needs_merge == 'true' && steps.premerge.outputs.has_conflicts == 'false'
+        run: |
+          if [ "${{ steps.premerge.outputs.regen_lock }}" = "true" ]; then
+            cargo metadata --format-version=1 >/dev/null
+            git add Cargo.lock
+          fi
+          cargo test -p yapfast-p2p
+
+      - name: Commit and push merged main
+        id: merge
+        run: |
+          echo "upstream_sha=${{ steps.fetch.outputs.upstream_sha }}" >> "$GITHUB_OUTPUT"
+          if [ "${{ steps.fetch.outputs.needs_merge }}" != "true" ]; then
+            echo "updated=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "chore(sync): merge upstream yapfast/yapfast@${{ steps.fetch.outputs.upstream_sha }}"
+          git push origin main
+          echo "new_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "updated=true" >> "$GITHUB_OUTPUT"
+
+  build-binaries:
+    name: Build updated Windows & Linux binaries
+    needs: sync
+    if: needs.sync.outputs.updated == 'true'
+    uses: ./.github/workflows/build-fork-windows.yml
+    with:
+      ref: ${{ needs.sync.outputs.new_sha }}
+    secrets: inherit

@@ -1,0 +1,45 @@
+[package]
+name = "yapfast-p2p"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+publish = false
+license = "GPL-3.0-or-later"
+
+[lints]
+workspace = true
+
+[lib]
+doctest = false
+
+[features]
+# TLS (`wss://`) via rustls, enabled by yapfast-core for production builds.
+# Kept optional so pure-Rust GNU builds without MSVC/aws-lc-rs can run the full
+# P2P unit & loopback integration test suite directly.
+default = []
+tls = ["tokio-tungstenite/__rustls-tls", "dep:rustls", "dep:rustls-platform-verifier"]
+
+[dependencies]
+anyhow.workspace = true
+base64 = "0.22"
+chacha20poly1305 = "0.10.1"
+directories.workspace = true
+ed25519-dalek = { version = "2.2", features = ["rand_core"] }
+futures-util.workspace = true
+hkdf = "0.12"
+hmac = "0.12"
+k256 = { version = "0.13", default-features = false, features = ["schnorr", "std"] }
+rand = "0.8"
+rustls = { workspace = true, optional = true }
+rustls-platform-verifier = { version = "0.7", optional = true }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "net", "macros", "io-util"] }
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect"] }
+tracing.workspace = true
+x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+
+[dev-dependencies]
+p2p-signaling = { path = "../../tools/p2p-signaling" }
+tempfile.workspace = true

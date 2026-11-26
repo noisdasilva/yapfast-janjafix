@@ -20,7 +20,7 @@ use iced::{
 use yapfast_core::{
     application::Action,
     stream_worker::Source,
-    voice::{Command, Resolution, StreamAudio, StreamQuality},
+    voice::{Command, Resolution, StreamAudio, StreamCodec, StreamQuality},
 };
 
 use crate::call::{Event, Popup};
@@ -61,14 +61,52 @@ pub enum Setting {
     Audio,
     Resolution,
     FrameRate,
+    Bitrate,
+    Codec,
 }
 
-const RESOLUTIONS: [(Resolution, &str); 3] = [
-    (Resolution::P720, "720p"),
-    (Resolution::P1080, "1080p"),
-    (Resolution::Source, "Source"),
+const RESOLUTIONS: [(Resolution, &str, &str); 4] = [
+    (Resolution::P720, "720p", "Lightest on CPU & network"),
+    (Resolution::P1080, "1080p", "Best balance"),
+    (Resolution::P1440, "1440p", "Sharper, ~2x viewer CPU/RAM"),
+    (Resolution::Source, "Source", "Native up to 4K, heaviest"),
 ];
-const FRAME_RATES: [u32; 3] = [15, 30, 60];
+const FRAME_RATES: [(u32, &str); 4] = [
+    (15, "Static screens, lowest CPU"),
+    (30, "Smooth, low CPU"),
+    (60, "Standard for games"),
+    (120, "Very heavy on both CPUs"),
+];
+const BITRATES: [(Option<u32>, &str, &str); 6] = [
+    (None, "Auto", "10M (720p) · 14M (1080p) · 24M (1440p+)"),
+    (Some(6_000), "6 Mbps", "Lightest on viewer CPU & upload"),
+    (Some(10_000), "10 Mbps", "Balanced for 1080p60"),
+    (Some(16_000), "16 Mbps", "Sharp 1080p/1440p, more CPU"),
+    (Some(24_000), "24 Mbps", "High detail, fast upload & CPU"),
+    (Some(32_000), "32 Mbps", "Max detail, heavy on viewer CPU"),
+];
+const CODECS: [(StreamCodec, &str, &str); 4] = [
+    (
+        StreamCodec::Auto,
+        "Auto",
+        "Best GPU codec (AV1 -> H.265 -> H.264)",
+    ),
+    (
+        StreamCodec::H264,
+        "H.264",
+        "Lightest on viewer CPU, best compat",
+    ),
+    (
+        StreamCodec::H265,
+        "H.265",
+        "Sharper per Mbps, ~2.5x viewer CPU",
+    ),
+    (
+        StreamCodec::Av1,
+        "AV1",
+        "Best efficiency, needs RTX 40 / RX 7000+",
+    ),
+];
 
 /// The share menu's sources and choices.
 pub struct Share {
@@ -100,7 +138,13 @@ impl Share {
         if self.switching {
             &[Setting::Audio]
         } else {
-            &[Setting::Audio, Setting::Resolution, Setting::FrameRate]
+            &[
+                Setting::Audio,
+                Setting::Resolution,
+                Setting::FrameRate,
+                Setting::Bitrate,
+                Setting::Codec,
+            ]
         }
     }
 
@@ -126,10 +170,25 @@ impl Share {
                 .into(),
             Setting::Resolution => RESOLUTIONS
                 .iter()
-                .find(|(resolution, _)| *resolution == self.quality.resolution)
-                .map_or("", |(_, label)| label)
+                .find(|(resolution, _, _)| *resolution == self.quality.resolution)
+                .map_or("", |(_, label, _)| label)
                 .into(),
             Setting::FrameRate => format!("{} fps", self.quality.fps).into(),
+            Setting::Bitrate => BITRATES
+                .iter()
+                .find(|(kbps, _, _)| *kbps == self.quality.bitrate_kbps)
+                .map_or_else(
+                    || match self.quality.bitrate_kbps {
+                        Some(kbps) => std::borrow::Cow::Owned(format!("{} Mbps", kbps / 1000)),
+                        None => std::borrow::Cow::Borrowed("Auto"),
+                    },
+                    |(_, label, _)| std::borrow::Cow::Borrowed(*label),
+                ),
+            Setting::Codec => CODECS
+                .iter()
+                .find(|(codec, _, _)| *codec == self.quality.codec)
+                .map_or("Auto", |(_, label, _)| label)
+                .into(),
         }
     }
 }
@@ -162,6 +221,8 @@ pub enum ShareEvent {
     Audio(StreamAudio),
     Resolution(Resolution),
     Fps(u32),
+    Bitrate(Option<u32>),
+    Codec(StreamCodec),
     HighQuality,
     Go,
 }
@@ -428,6 +489,18 @@ pub(in crate::call) fn share_event(app: &mut App, event: ShareEvent) -> Task<Mes
                 share.side = None;
             }
         }
+        ShareEvent::Bitrate(bitrate_kbps) => {
+            if let Some(share) = &mut app.call.share {
+                share.quality.bitrate_kbps = bitrate_kbps;
+                share.side = None;
+            }
+        }
+        ShareEvent::Codec(codec) => {
+            if let Some(share) = &mut app.call.share {
+                share.quality.codec = codec;
+                share.side = None;
+            }
+        }
         ShareEvent::HighQuality => {
             if let Some(share) = &mut app.call.share {
                 share.quality.high_quality = !share.quality.high_quality;
@@ -547,6 +620,8 @@ pub(super) fn share_menu<'a>(
                 Setting::Audio => "Audio",
                 Setting::Resolution => "Resolution",
                 Setting::FrameRate => "Frame rate",
+                Setting::Bitrate => "Bitrate",
+                Setting::Codec => "Codec",
             }
             .into(),
             icon: None,
@@ -672,22 +747,42 @@ pub(super) fn side_list<'a>(
             }
         }
         Setting::Resolution => {
-            for (resolution, label) in RESOLUTIONS {
+            for (resolution, label, note) in RESOLUTIONS {
                 rows = rows.push(choice(
                     label.into(),
-                    None,
+                    Some(note.into()),
                     resolution == share.quality.resolution,
                     ShareEvent::Resolution(resolution),
                 ));
             }
         }
         Setting::FrameRate => {
-            for fps in FRAME_RATES {
+            for (fps, note) in FRAME_RATES {
                 rows = rows.push(choice(
                     format!("{fps} fps").into(),
-                    None,
+                    Some(note.into()),
                     fps == share.quality.fps,
                     ShareEvent::Fps(fps),
+                ));
+            }
+        }
+        Setting::Bitrate => {
+            for (kbps, label, note) in BITRATES {
+                rows = rows.push(choice(
+                    label.into(),
+                    Some(note.into()),
+                    kbps == share.quality.bitrate_kbps,
+                    ShareEvent::Bitrate(kbps),
+                ));
+            }
+        }
+        Setting::Codec => {
+            for (codec, label, note) in CODECS {
+                rows = rows.push(choice(
+                    label.into(),
+                    Some(note.into()),
+                    codec == share.quality.codec,
+                    ShareEvent::Codec(codec),
                 ));
             }
         }
@@ -696,9 +791,8 @@ pub(super) fn side_list<'a>(
     let list = container(scroll_view(rows).height(Length::Shrink))
         .max_height(tallest)
         .into();
-    // As wide as a menu's submenu, whichever the setting: all three open
-    // on the same side.
-    Some((list, SUB_WIDTH, vec![SETTINGS, row]))
+    // Wide enough to show tradeoff subtitles cleanly beside the menu.
+    Some((list, SUB_WIDTH.max(264.0), vec![SETTINGS, row]))
 }
 
 /// Closes the open setting's choices, as Escape does before it closes the

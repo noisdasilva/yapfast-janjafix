@@ -76,7 +76,7 @@ pub struct Sharing {
     pub viewers: Vec<String>,
 }
 
-/// Watching someone's stream in the call.
+/// Watching someone's stream in the call; a call watches any number at once.
 #[derive(Clone, Debug)]
 pub struct Watching {
     /// Their user id, as in [`Participant::id`].
@@ -312,7 +312,7 @@ pub struct State {
     /// not received this device's audio key.
     pub warning: Option<String>,
     pub sharing: Option<Sharing>,
-    pub watching: Option<Box<Watching>>,
+    pub watching: Vec<Watching>,
     /// How the next screen share is sent.
     pub quality: StreamQuality,
     pub stream_audio: StreamAudio,
@@ -389,7 +389,7 @@ impl Default for State {
             error: None,
             warning: None,
             sharing: None,
-            watching: None,
+            watching: Vec::new(),
             quality: StreamQuality::default(),
             stream_audio: StreamAudio::default(),
             stream_app: None,
@@ -435,7 +435,7 @@ impl State {
         self.unmute_on_undeafen = false;
         self.warning = None;
         self.sharing = None;
-        self.watching = None;
+        self.watching.clear();
         self.camera_phase = CameraPhase::Off;
         self.can_film = false;
         self.link = None;
@@ -483,7 +483,8 @@ pub enum Command {
     FavoriteSound(String, bool),
     /// Watch the participant with this id's stream.
     Watch(String),
-    StopWatching,
+    /// Stop watching the stream of the participant with this id.
+    StopWatching(String),
     /// Remove memberships this device left in voice channels, for example
     /// after Yapfast was killed. Ignored during a call.
     LeaveStale,

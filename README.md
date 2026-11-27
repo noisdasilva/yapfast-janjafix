@@ -60,13 +60,11 @@ Algumas coisas para ter em mente:
 - Como a conexão é P2P direta, quem transmite e quem assiste trocam pacotes UDP diretamente entre si (o IP fica visível em nível de rede entre quem está naquela live, como no Parsec ou em jogos P2P).
 - O upload de quem transmite multiplica pelo número de pessoas assistindo ao mesmo tempo.
 
-## Download e atualizações
+## Download
 
 Baixe a versão mais recente (sem precisar de conta no GitHub) na página de [Releases](https://github.com/noisdasilva/yapfast-janjafix/releases/latest):
 - **Windows:** `yapfast-windows-x64.exe`
 - **Linux:** `yapfast-linux-x64.tar.gz`
-
-O repositório sincroniza automaticamente todo dia com o [yapfast/yapfast](https://github.com/yapfast/yapfast) e publica uma nova release sempre que sai atualização lá.
 
 ## Sobre o Yapfast
 

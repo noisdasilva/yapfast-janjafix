@@ -95,12 +95,26 @@ pub struct Watching {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Resolution {
+    P480,
     P720,
     #[default]
     P1080,
     P1440,
     /// The screen's own size, up to 4K.
     Source,
+}
+
+impl Resolution {
+    /// The largest outgoing frame. A source of another shape fits inside it.
+    pub const fn bounds(self) -> (u32, u32) {
+        match self {
+            Self::P480 => (854, 480),
+            Self::P720 => (1280, 720),
+            Self::P1080 => (1920, 1080),
+            Self::P1440 => (2560, 1440),
+            Self::Source => (3840, 2160),
+        }
+    }
 }
 
 /// Audio shared with Go Live. A window's id means nothing after a restart,
@@ -146,6 +160,9 @@ pub struct StreamQuality {
     /// Preferred encoder codec (`Auto` picks GPU AV1 -> H.265 -> H.264).
     #[serde(default)]
     pub codec: StreamCodec,
+    /// A quality-oriented preset on the hardware encoder when available.
+    #[serde(default)]
+    pub gpu_high_quality: bool,
 }
 
 impl Default for StreamQuality {
@@ -156,6 +173,7 @@ impl Default for StreamQuality {
             high_quality: false,
             bitrate_kbps: None,
             codec: StreamCodec::Auto,
+            gpu_high_quality: false,
         }
     }
 }
@@ -464,9 +482,13 @@ pub enum Command {
     Camera(String),
     /// Turn this account's camera on or off in the call.
     Video(bool),
-    /// Share a screen or window with Discord's Go Live, at this quality,
-    /// which is remembered for next time.
-    GoLive(StreamQuality),
+    /// Share a screen or window with Discord's Go Live.
+    GoLive {
+        /// The quality preference remembered for next time.
+        quality: StreamQuality,
+        /// The resolution applied to this source.
+        effective_resolution: Resolution,
+    },
     /// Change outgoing audio without restarting the video. The choice is
     /// remembered for next time.
     StreamAudio(StreamAudio),
@@ -639,7 +661,8 @@ async fn worker(
                 )
                 .await;
                 if let Err(error) = result {
-                    state.error = Some(error.to_string());
+                    let ended = "Voice ended. Join again to reconnect.";
+                    state.error = Some(said(&error.to_string(), ended, ended));
                 }
                 state.disconnected();
                 trim_after_call();
@@ -866,9 +889,79 @@ pub(crate) fn device_id(guid: &str, name: &str) -> String {
 /// Marks a device id made from the device's name.
 pub const NAMED: &str = "name:";
 
+/// What the voice panel says for `error`. Yapfast's own messages are
+/// sentences and show as they are; a library's or the system's words, such
+/// as PipeWire's "error input enum formats: No such file or directory" or
+/// "No such file or directory (os error 2)", go to the log, and the panel
+/// says `missing` when they name a device that isn't there, or `failed`.
+pub fn said(error: &str, failed: &str, missing: &str) -> String {
+    if is_sentence(error) {
+        return error.to_owned();
+    }
+    let gone = [
+        "No such file or directory",
+        "No such device",
+        "No such entity",
+        "not found",
+    ]
+    .iter()
+    .any(|words| error.contains(words));
+    tracing::warn!(error, gone, "said plainly in the voice panel");
+    if gone { missing } else { failed }.to_owned()
+}
+
+/// Whether `text` is one of Yapfast's messages: a capitalised sentence with
+/// its stop, and no error code. A library's words start lowercase, as in
+/// `context: cause` chains, or lack the stop.
+fn is_sentence(text: &str) -> bool {
+    text.chars().next().is_some_and(char::is_uppercase)
+        && text.ends_with(['.', '!', '?'])
+        && !text.contains("(os error")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_voice_panel_says_a_libraries_error_plainly() {
+        let camera = |error| {
+            said(
+                error,
+                "Could not start your camera.",
+                "No camera found. Connect one and try again.",
+            )
+        };
+        // Yapfast's own sentences stay as they are.
+        assert_eq!(
+            camera("Could not start your camera. It may be in use by another app."),
+            "Could not start your camera. It may be in use by another app."
+        );
+        assert_eq!(
+            camera("Lost the stream: the server went away."),
+            "Lost the stream: the server went away."
+        );
+        // PipeWire's and the system's words don't reach the panel.
+        assert_eq!(
+            camera("error input enum formats: No such file or directory"),
+            "No camera found. Connect one and try again."
+        );
+        assert_eq!(
+            camera("could not open the video frames file: No such file or directory (os error 2)"),
+            "No camera found. Connect one and try again."
+        );
+        assert_eq!(
+            camera("No such entity"),
+            "No camera found. Connect one and try again."
+        );
+        assert_eq!(
+            camera("error alloc buffers: Invalid argument"),
+            "Could not start your camera."
+        );
+        assert_eq!(camera("Input/output error"), "Could not start your camera.");
+        assert_eq!(camera("task 12 panicked"), "Could not start your camera.");
+        assert_eq!(camera(""), "Could not start your camera.");
+    }
 
     #[test]
     fn devices_without_a_guid_are_known_by_name_and_choices_stay_on_disk() {
@@ -887,6 +980,7 @@ mod tests {
                 high_quality: true,
                 bitrate_kbps: Some(16_000),
                 codec: StreamCodec::H264,
+                gpu_high_quality: true,
             },
             ..Default::default()
         };
@@ -905,6 +999,9 @@ mod tests {
         .unwrap();
         assert_eq!(Chosen::read(&path).quality, StreamQuality::default());
         assert_eq!(Chosen::read(&path).audio, ChosenAudio::All);
+        let before_gpu: StreamQuality =
+            serde_json::from_str(r#"{"resolution":"p1080","fps":30,"high_quality":true}"#).unwrap();
+        assert!(before_gpu.high_quality && !before_gpu.gpu_high_quality);
         std::fs::write(&path, b"not json").unwrap();
         assert!(Chosen::read(&path).speaker.is_none());
     }

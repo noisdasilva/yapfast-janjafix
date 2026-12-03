@@ -192,6 +192,7 @@ pub enum Drop {
     Camera,
     Entrance,
     Start,
+    ThemeImport,
     /// A keybind's action, by its row.
     Keybind(usize),
 }
@@ -202,6 +203,7 @@ pub struct Settings {
     pub section: Option<Section>,
     pub query: String,
     pub open: Option<Drop>,
+    theme_filter: appearance::ThemeFilter,
     /// The version was copied a moment ago, which the stamp and About say.
     pub copied: bool,
     /// Themes' editor while it's open, and the theme as edited,
@@ -221,6 +223,8 @@ pub struct Settings {
     /// Voice's state while it shows: the push-to-talk key being recorded,
     /// the camera being tried, the gate's meter, the entrance sounds.
     pub voice: voice::Voice,
+    /// The source menu, file picker, and preview in Sounds.
+    sound_editor: pages::sounds::Editor,
     /// What Appearance's Font says of the files just chosen that didn't
     /// load, until the next change; none shows the standing note
     /// (`custom_font::note`).
@@ -265,6 +269,7 @@ pub enum Event {
     EditProfile,
     /// A preference changed: see [`pages::Pref`].
     Pref(pages::Pref),
+    Sounds(pages::sounds::Event),
     /// My Account's and the Discord page's buttons.
     Account(pages::AccountEvent),
     Game(pages::GameEvent),
@@ -315,6 +320,9 @@ impl Settings {
         self.record = None;
         if let Some(before) = before.filter(|before| *before != section) {
             leave_new(cx, before);
+        }
+        if before == Some(Section::Sounds) && section != Section::Sounds {
+            self.sound_editor = Default::default();
         }
         if before == Some(Section::Themes) && section != Section::Themes {
             self.cancel_theme(cx);
@@ -373,6 +381,7 @@ impl Settings {
             Event::EditProfile => cx.dispatch(Action::EditProfile),
             Event::Restart => cx.request(Request::Restart),
             Event::Pref(pref) => self.pref(pref, cx),
+            Event::Sounds(event) => return self.sound_event(event, cx),
             Event::Account(event) => self.account_event(event, cx),
             Event::Game(event) => self.game_event(event, cx),
             Event::Voice(event) => self.voice_event(event, cx),
@@ -487,6 +496,7 @@ impl Closes for Settings {
     /// and the key's recording go with its state, and linking Discord from
     /// its page stops.
     fn close(&mut self, cx: &mut Cx<'_>, why: Why) {
+        self.sound_editor = Default::default();
         // The mic test's call hears again, muted as it was.
         self.end_mic_test(cx);
         if let Some(section) = self.section {
@@ -632,10 +642,11 @@ impl<'a> Page<'a> {
         let surface = yapfast_core::themes::package::art::ArtSurface::Settings;
         let decorated =
             self.cx.themes.decorates(&theme.id, surface) || theme.package_paint("panel").is_some();
+        // Settings rise over the window: solid while it's see-through.
         let panel = if decorated {
             iced::Color::TRANSPARENT
         } else {
-            theme.panel
+            theme.risen(theme.panel)
         };
         // Inside the card's 1 px edge, as the sheet's parts (see
         // `sheet::backdrop`).
@@ -650,9 +661,11 @@ impl<'a> Page<'a> {
         // settings are glass.
         let glass = self.cx.themes.glass(&theme.id, surface).is_some();
         let chat: iced::Background = if !decorated {
-            theme.chat.into()
+            theme.risen(theme.chat).into()
         } else if glass {
             iced::Color::TRANSPARENT.into()
+        } else if theme.clear > 0.0 {
+            theme.risen(theme.sidebar).into()
         } else {
             theme.surface_paint("sidebar")
         };
@@ -717,11 +730,15 @@ impl<'a> Page<'a> {
             let (muted, ink) = (theme.muted, theme.text);
             names = names.push(
                 button(
-                    row![
-                        text("Edit Profile").size(13),
-                        self.cx.look.glyph(Icon::Pencil, 12, theme.muted)
-                    ]
-                    .spacing(4)
+                    container(
+                        row![
+                            text("Edit Profile").size(13),
+                            self.cx.look.glyph(Icon::Pencil, 12, theme.muted)
+                        ]
+                        .spacing(4)
+                        .align_y(Alignment::Center),
+                    )
+                    .height(Length::Fill)
                     .align_y(Alignment::Center),
                 )
                 .padding(0)

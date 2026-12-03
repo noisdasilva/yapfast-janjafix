@@ -15,7 +15,7 @@ use yapfast_discord::{
     ready::PRIVATE,
     service::{Discord, Live, Snapshot, Status, VoiceServer},
     stream::{self, StreamServer},
-    voice::{Call as DiscordCall, MOVE_GRACE, live_microphone},
+    voice::{Call as DiscordCall, live_microphone},
 };
 use yapfast_p2p::{P2pConfig, P2pRoom, RoomSnapshot};
 
@@ -28,7 +28,7 @@ use crate::{
     stream_worker::{self, Report, Worker},
     voice::{
         CameraPhase, Chosen, Command, Link, LinkStats, Participant, Phase, Quality, SharePhase,
-        Sharing, State, StreamQuality, StreamStats, WatchStats, Watching, devices,
+        Sharing, State, StreamQuality, StreamStats, WatchStats, Watching, devices, said,
     },
 };
 
@@ -610,20 +610,24 @@ pub(crate) async fn call(
                 discord.ring(&channel).await
             }));
         }
+        // Who the voice server says is connected goes to the gateway's
+        // snapshots, which list there anyone its voice states miss.
+        let connected = call.connected();
+        let mut heard = 0;
         let mut ticks = tokio::time::interval(Duration::from_millis(150));
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut volumes = crate::volume::changes();
-        // The voice connection dropped, and the call ends when `lost` comes
-        // unless Discord says it moved the call meanwhile.
-        let mut dropped = false;
-        let lost = tokio::time::sleep(MOVE_GRACE);
-        tokio::pin!(lost);
         // Alone in a one-to-one call since the last time this became so,
         // and the call ends when `alone_until` comes.
         let mut by_myself = false;
         let alone_until = tokio::time::sleep(IDLE_DISCONNECT);
         tokio::pin!(alone_until);
         loop {
+            if connected.changes() != heard {
+                let (changes, users) = connected.read();
+                heard = changes;
+                discord.heard_in_call(guild, &channel, &users);
+            }
             let idle_now = idle(&discord_states.borrow(), guild, &channel);
             if idle_now && !by_myself {
                 alone_until.as_mut().reset(tokio::time::Instant::now() + idle_wait());
@@ -761,7 +765,7 @@ pub(crate) async fn call(
                                     }
                                     Err(error) => {
                                         state.muted = true;
-                                        state.error = Some(error.to_string());
+                                        state.error = Some(said(&error.to_string(), "Could not open your microphone. Check permissions or choose another device.", "Your microphone isn't connected. Choose another in Voice settings."));
                                     }
                                 }
                             }
@@ -837,16 +841,19 @@ pub(crate) async fn call(
                                 state.error = Some(format!("Could not change stream audio: {error:#}"));
                             }
                         }
-                        Some(Command::GoLive(quality)) => {
+                        Some(Command::GoLive { quality, effective_resolution }) => {
                             if share.is_none() {
                                 state.quality = quality;
                                 Chosen::write(remembered, state);
-                                match Share::start(state, quality) {
+                                match Share::start(state, StreamQuality {
+                                    resolution: effective_resolution,
+                                    ..quality
+                                }) {
                                     Ok(started) => {
                                         share = Some(started);
                                         state.error = None;
                                     }
-                                    Err(error) => state.error = Some(format!("{error:#}")),
+                                    Err(error) => state.error = Some(said(&format!("{error:#}"), "Could not share your screen.", "Could not share your screen.")),
                                 }
                             }
                         }
@@ -946,7 +953,7 @@ pub(crate) async fn call(
                                 stopped.stop(&mut call, p2p.as_ref());
                             }
                             state.camera_phase = CameraPhase::Off;
-                            state.error = Some(error.to_string());
+                            state.error = Some(said(&error.to_string(), "Could not start your camera.", "No camera found. Connect one and try again."));
                         }
                     }
                     discord.set_self(
@@ -1017,6 +1024,7 @@ pub(crate) async fn call(
                             | Report::Opened { .. }
                             | Report::Needs { .. }
                             | Report::Finished
+                            | Report::Played { .. }
                             | Report::Screen { .. },
                         ) => {}
                         Some(Report::Ended { error }) => {
@@ -1024,7 +1032,7 @@ pub(crate) async fn call(
                                 stopped.stop(discord, state);
                             }
                             starting = None;
-                            state.error = error;
+                            state.error = error.map(|error| said(&error, "Screen sharing stopped.", "Screen sharing stopped."));
                         }
                         // The reports end with Ended, so this is a worker gone quietly.
                         None => {
@@ -1046,7 +1054,7 @@ pub(crate) async fn call(
                                 && let Some(stopped) = share.take()
                             {
                                 stopped.stop(discord, state);
-                                state.error = Some(error.to_string());
+                                state.error = Some(said(&error.to_string(), "Screen sharing stopped.", "Screen sharing stopped."));
                             }
                         }
                         Err(error) => {
@@ -1054,7 +1062,7 @@ pub(crate) async fn call(
                             if let Some(stopped) = share.take() {
                                 stopped.stop(discord, state);
                             }
-                            state.error = Some(error.to_string());
+                            state.error = Some(said(&error.to_string(), "Could not share your screen.", "Could not share your screen."));
                         }
                     }
                     snapshots.send_replace(state.clone());
@@ -1135,13 +1143,14 @@ pub(crate) async fn call(
                             | Report::Opened { .. }
                             | Report::Needs { .. }
                             | Report::Finished
+                            | Report::Played { .. }
                             | Report::Screen { .. },
                         )) => {}
                         WatchEvent::Report(None) => stop = Some(None),
                     }
                     if let Some(error) = stop {
                         watches.remove(at).stop(discord, state);
-                        state.error = error;
+                        state.error = error.map(|error| said(&error, "The stream stopped.", "The stream stopped."));
                     }
                     snapshots.send_replace(state.clone());
                 }
@@ -1230,16 +1239,19 @@ pub(crate) async fn call(
                             p2p = Some(next_room);
                         }
                         snapshots.send_replace(state.clone());
+                        // Those connected in the last channel aren't in
+                        // this one; the call's connection there says who is.
+                        discord.heard_in_call(guild, &channel, &[]);
+                        heard = connected.changes();
                     }
                     // Discord moved the call to another voice server: the
                     // call carries on there.
                     Live::VoiceMoved { guild: moved, server: next } if moved == guild => {
-                        if dropped || next.endpoint != server.endpoint || next.token != server.token {
+                        if next.endpoint != server.endpoint || next.token != server.token || next.session_id != server.session_id {
                             tracing::info!("Discord moved the call to another voice server");
                             match tokio::time::timeout(MOVE_TIMEOUT, call.move_to(&next, &channel)).await {
                                 Ok(Ok(())) => {
                                     server = next;
-                                    dropped = false;
                                 }
                                 Ok(Err(error)) => {
                                     tracing::warn!(error = format!("{error:#}"), "could not follow the call to its new voice server");
@@ -1257,7 +1269,7 @@ pub(crate) async fn call(
                             && let Some(stopped) = share.take()
                         {
                             stopped.stop(discord, state);
-                            state.error = Some(error.to_string());
+                            state.error = Some(said(&error.to_string(), "Screen sharing stopped.", "Screen sharing stopped."));
                         }
                         if let Some(at) = watches.iter().position(|watching| watching.key == next.stream_key && watching.opening.is_none()) {
                             if let Some(shown) = watches[at].shown(state) {
@@ -1265,7 +1277,7 @@ pub(crate) async fn call(
                             }
                             if let Err(error) = watches[at].open(&next, state) {
                                 watches.remove(at).stop(discord, state);
-                                state.error = Some(format!("{error:#}"));
+                                state.error = Some(said(&format!("{error:#}"), "The stream stopped.", "The stream stopped."));
                             }
                         }
                         snapshots.send_replace(state.clone());
@@ -1273,13 +1285,7 @@ pub(crate) async fn call(
                     _ => {}
                 },
                 Some(reason) = endings.recv() => {
-                    // Discord ends the connection when it moves the call,
-                    // perhaps before it says where to.
                     tracing::warn!(%reason, "Discord voice disconnected");
-                    dropped = true;
-                    lost.as_mut().reset(tokio::time::Instant::now() + MOVE_GRACE);
-                }
-                () = &mut lost, if dropped => {
                     bail!("Discord voice disconnected. Join again to reconnect.");
                 }
                 // Discord's client says why in the DM, then leaves.
@@ -1330,6 +1336,7 @@ pub(crate) async fn call(
     drop(cameras);
     hearing.set_output(None);
     call.leave();
+    discord.heard_in_call(guild, &channel, &[]);
     discord.leave(guild);
     result
 }

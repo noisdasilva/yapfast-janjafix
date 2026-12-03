@@ -51,7 +51,9 @@ suppression and its strength, the room's echo, leveling, the microphone's
 volume) before the gate, so it plays without holding push to talk, and at
 the speakers' volume. The gate's meter (`GateMeter`) runs it: started with
 playback, it sends each processed block to a playback thread through a
-channel four blocks deep, dropping blocks rather than falling behind.
+channel four blocks deep, dropping blocks rather than falling behind. With
+the microphone raw or stereo ([Voice modules](discord/voice.md#voice-modules))
+it plays it as it's sent, in stereo for a stereo microphone.
 Tests open no device.
 
 As in Discord's client, a meter of notches lights to the microphone's
@@ -200,7 +202,7 @@ default, Felt piano, Soft marimba, Mellow Rhodes, Glow and Flute, all in F
 major pentatonic so any two sound well together. Felt piano, Soft marimba,
 Mellow Rhodes and Glow are synthesized; New Kalimba and Flute play the same
 notes on one recorded note each, made with ElevenLabs' sound generator and kept
-as 24 kHz samples in `crates/yapfast-core/sounds/`, played faster or slower for
+as 24 kHz samples in `assets/sounds/instruments/`, played faster or slower for
 each note. They play on the call's speakers through `audio_io.rs`, on Linux and
 Windows, like ringing. Settings › Sounds chooses the set and the volume, from
 0% to 200%. A slider's percentage becomes a gain by its square, which spreads
@@ -236,7 +238,7 @@ and left it showing another device once the list changed. Yapfast calls'
 own audio goes through WebRTC's device module, which these don't cover.
 
 Right-clicking someone in a call, in the sidebar or on their tile, sets how
-loud they sound from 0% to 200%, and their stream's sound too while they're
+loud they sound from 0% to 400%, and their stream's sound too while they're
 live. A drag snaps to 100% near it. The sliders follow Discord's, read from its
 web client: below 100% the gain is `(slider / 100)^2.8`, so 50% is about −17 dB
 and 40% a gain of 0.077; above it each 100% adds 6 dB (`volume::from_slider`).
@@ -251,16 +253,17 @@ track's volume through WebRTC's `SetVolume` by track id.
 
 Settings › Voice & video has a volume under each device, as Discord's
 does: "Microphone volume" sets how loud every call sends you, and "Speaker
-volume" how loud every call plays, both from 0% to 200% on the same curve
+volume" how loud every call plays, both from 0% to 400% on the same curve
 as a person's volume, with 100% marked. Dragging plays each step at once,
 and letting go saves the value in `layout.json` (`microphone_volume`,
 `speaker_volume`). Everyone in a call, and their stream's sound, plays at
 their own volume times the speakers' (`volume::heard`), so Yapfast calls
-set it on each track as above and Discord voice mixes with it. The
-microphone's volume applies with leveling, as one gain ramped across each
-10 ms block, and like leveling it never pushes a peak past 90% of full
-scale, so a boosted microphone doesn't clip on a shout; leveling hears the
-voice before the volume, so changing it doesn't move your usual level.
+set it on each track as above, up to WebRTC's gain limit of 10, and Discord
+voice mixes with it. The microphone's volume applies with leveling, as one
+gain ramped across each 10 ms block, and like leveling it never pushes a
+peak past 90% of full scale, so a boosted microphone doesn't clip on a shout.
+Leveling hears the voice before the volume, so changing it doesn't move your
+usual level.
 Yapfast's own sounds keep their volume in Settings › Sounds.
 
 Settings' "Even out your voice", on unless turned off, levels the microphone
@@ -394,6 +397,13 @@ Yapfast reports call problems instead of leaving them in the log:
 - Join failures name the cause users can act on: a homeserver without sticky
   events (MSC4354), a missing MatrixRTC transport, or a calling service that
   refused the connection.
+- The voice panel shows only Yapfast's own sentences (`voice::said`). A
+  library's or the system's words, such as PipeWire's "error input enum
+  formats: No such file or directory", go to the log, and the panel says what
+  stopped in plain words: "No camera found. Connect one and try again." when
+  they name a device that isn't there, "Could not start your camera." or
+  "Screen sharing stopped." otherwise. A camera's error shows only after
+  turning the camera on.
 
 `testing/test_voice_reliability.py` checks these with separate processes, the
 local stack and private PulseAudio null devices; no physical microphone is

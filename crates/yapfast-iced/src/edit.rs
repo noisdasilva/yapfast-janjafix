@@ -9,7 +9,7 @@
 
 use iced::{
     Alignment, Element, Length, Padding, Task,
-    widget::{Id, button, column, container, operation, row, scrollable::AbsoluteOffset, text},
+    widget::{Id, button, column, container, operation, row, text},
 };
 use yapfast_core::application::Action;
 
@@ -22,8 +22,8 @@ use crate::{
     picker::Target,
     pictures::Icon,
     popover::{Popover, Side},
-    timeline::TIMELINE,
 };
+use yapfast_core::i18n::tr;
 
 /// Room kept under a row as its edit opens, so the field is in view as it
 /// grows from the message's text.
@@ -79,21 +79,14 @@ pub(crate) fn reveal_row(app: &mut App, index: usize) -> Task<Message> {
         app.timeline.tops[index],
         app.timeline.tops[index + 1] + EDIT_ROOM,
     );
-    app.timeline.from_end = if bottom > view_bottom {
+    let from_end = if bottom > view_bottom {
         (total - bottom).max(0.0)
     } else if top < view_top {
         (total - app.timeline.height - top).max(0.0)
     } else {
         return Task::none();
     };
-    app.timeline.at_end = app.timeline.from_end <= 2.0;
-    operation::scroll_to(
-        TIMELINE,
-        AbsoluteOffset {
-            x: None,
-            y: Some(app.timeline.from_end),
-        },
-    )
+    crate::timeline::scroll::move_to(app, from_end)
 }
 
 /// The edit's field's top in the window, roughly: its row's foot less
@@ -144,13 +137,13 @@ pub fn inline_edit<'a>(ctx: crate::ctx::Ctx<'a>) -> Element<'a, Message> {
     let emoji = crate::composer::composer_button(
         ctx,
         Icon::Smile,
-        "Add an emoji",
+        tr("Add an emoji"),
         18,
         tint,
         Some(Message::Write(Event::EditEmoji)),
     );
     let line = row![
-        field,
+        ctx.cover_edit(field),
         container(emoji).padding(Padding::ZERO.bottom(BUTTON_INSET))
     ]
     .spacing(6)
@@ -184,10 +177,10 @@ pub fn inline_edit<'a>(ctx: crate::ctx::Ctx<'a>) -> Element<'a, Message> {
         .style(ink_style(theme.link, theme.text))
     };
     let hint = row![
-        words("escape to"),
-        link("cancel", Event::CancelEdit),
-        words("\u{2022} enter to"),
-        link("save", Event::SaveEdit),
+        words(tr("escape to")),
+        link(tr("cancel"), Event::CancelEdit),
+        words(tr("\u{2022} enter to")),
+        link(tr("save"), Event::SaveEdit),
     ]
     .spacing(3);
     column![container(frame).width(Length::Fill), hint]

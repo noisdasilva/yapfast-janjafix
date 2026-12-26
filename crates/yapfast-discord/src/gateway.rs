@@ -35,7 +35,7 @@ use tokio_tungstenite::{
     },
 };
 
-use crate::{client, event::Event, member_list, websocket};
+use crate::{client, event::Event, websocket};
 
 const URL: &str = "wss://gateway.discord.gg";
 /// What the web client asks of the gateway: JSON, compressed as one zlib
@@ -305,6 +305,7 @@ impl Gateway {
     pub async fn connect(
         token: &str,
         presence: Value,
+        client_state: Value,
         reconnects: &mut Reconnects,
     ) -> Result<(Self, Value)> {
         let test_server = client::test_server();
@@ -319,7 +320,7 @@ impl Gateway {
         };
         let limiter = Limiter::new(SEND_LIMIT, SEND_WINDOW);
         let (mut gateway, ready) =
-            Self::connect_to(&url, token, presence, reconnects, limiter).await?;
+            Self::connect_to(&url, token, presence, client_state, reconnects, limiter).await?;
         if test_server.is_none() {
             gateway.voice_ranking = Some(crate::voice_regions::Ranking::start());
         }
@@ -330,13 +331,22 @@ impl Gateway {
     #[cfg(test)]
     pub(crate) async fn connect_at(url: &str, presence: Value) -> Result<(Self, Value)> {
         let limiter = Limiter::new(SEND_LIMIT, SEND_WINDOW);
-        Self::connect_to(url, "token", presence, &mut Reconnects::default(), limiter).await
+        Self::connect_to(
+            url,
+            "token",
+            presence,
+            json!({"guild_versions": {}}),
+            &mut Reconnects::default(),
+            limiter,
+        )
+        .await
     }
 
     async fn connect_to(
         url: &str,
         token: &str,
         presence: Value,
+        client_state: Value,
         reconnects: &mut Reconnects,
         limiter: Limiter,
     ) -> Result<(Self, Value)> {
@@ -363,7 +373,7 @@ impl Gateway {
             "properties": client::properties(),
             "presence": presence,
             "compress": false,
-            "client_state": {"guild_versions": {}},
+            "client_state": client_state,
         });
         connection.write(IDENTIFY, &identify).await?;
 
@@ -464,7 +474,7 @@ impl Gateway {
             }
             tracing::trace!(
                 measured = measured.is_some(),
-                ?regions,
+                regions = regions.len(),
                 "preferring Discord voice regions"
             );
         };
@@ -477,16 +487,21 @@ impl Gateway {
 
     /// Subscribes to a server while one of its channels is on screen, as the
     /// web client does. Large servers send their messages only to subscribers.
-    /// With `channel`, Discord also sends that channel's member list, its
-    /// first [`member_list::ROWS`] rows, as GUILD_MEMBER_LIST_UPDATE.
-    pub async fn subscribe(&mut self, guild_id: &str, channel: Option<&str>) -> Result<()> {
+    /// With a channel, Discord also sends that channel's member list, the
+    /// ranges of rows given (see [`crate::member_list::ranges`]), as
+    /// GUILD_MEMBER_LIST_UPDATE.
+    pub async fn subscribe(
+        &mut self,
+        guild_id: &str,
+        list: Option<(&str, &[[usize; 2]])>,
+    ) -> Result<()> {
         let mut subscription = json!({
             "typing": true,
             "activities": true,
             "threads": true,
         });
-        if let Some(channel) = channel {
-            subscription["channels"] = json!({channel: [[0, member_list::ROWS - 1]]});
+        if let Some((channel, ranges)) = list {
+            subscription["channels"] = json!({channel: ranges});
         }
         self.send(
             GUILD_SUBSCRIPTIONS_BULK,
@@ -761,7 +776,7 @@ impl Connection {
                     Some(Command::Send(PRESENCE_UPDATE, data)) => self.presence = Some(data),
                     Some(Command::Send(op, data)) => {
                         if free_at > Instant::now() {
-                            tracing::warn!("holding back a gateway command to stay under Discord's limit");
+                            tracing::debug!(op, "gateway command deferred");
                         }
                         *held = Some((op, data));
                     }
@@ -871,7 +886,11 @@ impl Connection {
         else {
             return Err(lost);
         };
-        tracing::info!(error = %lost, "resuming the Discord gateway session");
+        tracing::debug!(
+            close_code = lost.downcast_ref::<Closed>().map(|closed| closed.code),
+            failure = websocket::failure(&lost),
+            "resuming gateway session"
+        );
         let url = format!("{}{QUERY}", resume_url.trim_end_matches('/'));
         loop {
             if self.resumes >= RESUME_TRIES {
@@ -886,7 +905,11 @@ impl Connection {
             self.resumes += 1;
             match self.reconnect(&url, &session_id).await {
                 Ok(()) => return Ok(()),
-                Err(error) => tracing::warn!(%error, "could not resume the gateway session"),
+                Err(error) => tracing::debug!(
+                    attempt = self.resumes,
+                    failure = websocket::failure(&error),
+                    "gateway resume failed"
+                ),
             }
         }
     }
@@ -984,7 +1007,7 @@ impl Inflater {
             }
             &self.partial
         };
-        let inflated = inflate(&mut self.zlib, compressed, &mut self.inflated);
+        let inflated = inflate(&mut self.zlib, compressed, &mut self.inflated, MAX_PAYLOAD);
         let payload = inflated.and_then(|()| {
             serde_json::from_slice(&self.inflated).context("could not understand Discord's gateway")
         });
@@ -1000,13 +1023,21 @@ impl Inflater {
 }
 
 /// Inflates all of `compressed` into `out`.
-fn inflate(zlib: &mut flate2::Decompress, mut compressed: &[u8], out: &mut Vec<u8>) -> Result<()> {
+fn inflate(
+    zlib: &mut flate2::Decompress,
+    mut compressed: &[u8],
+    out: &mut Vec<u8>,
+    limit: usize,
+) -> Result<()> {
     loop {
         if out.len() == out.capacity() {
-            if out.len() >= MAX_PAYLOAD {
+            if out.len() >= limit {
                 bail!("Discord's gateway sent too much at once");
             }
-            out.reserve((compressed.len() * 4).clamp(16 << 10, MAX_PAYLOAD - out.len()));
+            let remaining = limit - out.len();
+            // Keep geometric growth, but never double past the payload limit.
+            let estimate = compressed.len().saturating_mul(4).max(16 << 10);
+            out.reserve_exact(out.len().max(estimate).min(remaining));
         }
         let (read, written) = (zlib.total_in(), out.len());
         zlib.decompress_vec(compressed, out, flate2::FlushDecompress::Sync)
@@ -1080,7 +1111,14 @@ mod tests {
         async fn session(&self, interval: Duration, limiter: Limiter) -> (Gateway, Peer) {
             let mut reconnects = Reconnects::default();
             let (connected, peer) = tokio::join!(
-                Gateway::connect_to(&self.url, "token", json!({}), &mut reconnects, limiter),
+                Gateway::connect_to(
+                    &self.url,
+                    "token",
+                    json!({}),
+                    json!({"guild_versions": {}}),
+                    &mut reconnects,
+                    limiter,
+                ),
                 async {
                     let mut peer = self.accept(interval).await;
                     assert_eq!(peer.command().await["op"], IDENTIFY);
@@ -1367,10 +1405,17 @@ mod tests {
             std::future::pending::<()>().await;
         });
         let started = Instant::now();
-        let error = Gateway::connect_to(&url, "", json!({}), &mut Reconnects::default(), limiter())
-            .await
-            .err()
-            .unwrap();
+        let error = Gateway::connect_to(
+            &url,
+            "",
+            json!({}),
+            json!({"guild_versions": {}}),
+            &mut Reconnects::default(),
+            limiter(),
+        )
+        .await
+        .err()
+        .unwrap();
         assert!(error.to_string().contains("didn't answer"), "{error:#}");
         assert!(started.elapsed() < IO_TIMEOUT * 2);
         silent.abort();
@@ -1383,10 +1428,17 @@ mod tests {
             let _socket = tokio_tungstenite::accept_async(stream).await.unwrap();
             std::future::pending::<()>().await;
         });
-        let error = Gateway::connect_to(&url, "", json!({}), &mut Reconnects::default(), limiter())
-            .await
-            .err()
-            .unwrap();
+        let error = Gateway::connect_to(
+            &url,
+            "",
+            json!({}),
+            json!({"guild_versions": {}}),
+            &mut Reconnects::default(),
+            limiter(),
+        )
+        .await
+        .err()
+        .unwrap();
         assert!(error.to_string().contains("didn't greet"), "{error:#}");
         silent.abort();
     }
@@ -1546,7 +1598,14 @@ mod tests {
             timeout(Duration::from_millis(200), peer.socket.next()).await
         };
         let (connected, sent) = tokio::join!(
-            Gateway::connect_to(&discord.url, "", json!({}), &mut reconnects, limiter()),
+            Gateway::connect_to(
+                &discord.url,
+                "",
+                json!({}),
+                json!({"guild_versions": {}}),
+                &mut reconnects,
+                limiter(),
+            ),
             accept,
         );
         let error = connected.err().unwrap();
@@ -1637,6 +1696,19 @@ mod tests {
             .unwrap();
         assert!(out.ends_with(&FLUSHED));
         out
+    }
+
+    #[test]
+    fn inflation_stops_at_the_limit_even_when_less_than_a_chunk_remains() {
+        let limit = 64 << 10;
+        for size in [limit - 1, limit + 1] {
+            let mut encoder = flate2::Compress::new(flate2::Compression::fast(), true);
+            let data = deflated(&mut encoder, &json!("a".repeat(size - 2)));
+            let mut out = Vec::with_capacity(limit - 4096);
+            let result = inflate(&mut flate2::Decompress::new(true), &data, &mut out, limit);
+            assert_eq!(result.is_ok(), size < limit);
+            assert_eq!(out.len(), size.min(limit));
+        }
     }
 
     #[test]

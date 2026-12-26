@@ -54,8 +54,8 @@ fn links_discord_by_qr_code_and_unlinks_it() {
         [Effect::OpenPage(opened)] if *opened == page
     ));
     assert!(matches!(
-        app.linking(Progress::Linked).as_slice(),
-        [Effect::Backend(Command::Discord(DiscordCommand::Start))]
+        app.linking(Progress::Linked(Default::default())).as_slice(),
+        [Effect::Backend(Command::Discord(DiscordCommand::Start(_)))]
     ));
     assert_eq!(app.state.discord_link, None);
     assert!(app.state.discord_linked);
@@ -88,15 +88,18 @@ fn links_discord_by_qr_code_and_unlinks_it() {
         app.dispatch(Action::CancelDiscordLink).as_slice(),
         [Effect::StopDiscordLink]
     ));
-    assert!(app.linking(Progress::Linked).is_empty());
+    assert!(app.linking(Progress::Linked(Default::default())).is_empty());
     assert!(!app.state.discord_linked);
 
     // Without a session, as in a build without Matrix, linking signs in.
     let mut app = Application::default();
     app.dispatch(Action::LinkDiscord);
+    app.linking(Progress::Checking);
+    assert_eq!(app.state.discord_link, Some(DiscordLink::Checking));
+    assert!(!app.state.discord_linked);
     assert!(matches!(
-        app.linking(Progress::Linked).as_slice(),
-        [Effect::Start(chat::Start::Restore)]
+        app.linking(Progress::Linked(Default::default())).as_slice(),
+        [Effect::Start(chat::Start::Discord(_))]
     ));
     assert!(app.state.busy);
 }
@@ -107,6 +110,7 @@ fn linked_accounts(app: &mut Application, ids: &[&str], active: &str) {
         accounts: ids
             .iter()
             .map(|id| chat::DiscordAccount {
+                needs_login: false,
                 id: (*id).into(),
                 username: format!("user{id}"),
                 name: format!("User {id}"),
@@ -168,6 +172,56 @@ fn switches_between_linked_discord_accounts() {
     assert!(!app.state.can_go_back());
     assert_eq!(app.state.draft_in(&dm), "");
     assert_eq!(app.state.draft_in("!matrix:example.org"), "kept");
+    app.state
+        .drafts
+        .insert(dm.clone(), "account two's draft".into());
+    app.apply(Event::DiscordSwitched);
+    linked_accounts(&mut app, &["1", "2"], "1");
+    assert_eq!(app.state.draft_in(&dm), "from the account before");
+    // Each account has its own.
+    app.apply(Event::DiscordSwitched);
+    linked_accounts(&mut app, &["1", "2"], "2");
+    assert_eq!(app.state.draft_in(&dm), "account two's draft");
+    // An account logged out of takes its drafts with it, and unlinking
+    // takes the active one's.
+    linked_accounts(&mut app, &["2"], "2");
+    assert!(app.discord_composers.is_empty());
+    app.apply(Event::DiscordUnlinked);
+    assert_eq!(app.state.draft_in(&dm), "");
+    assert_eq!(app.state.draft_in("!matrix:example.org"), "kept");
+}
+
+#[test]
+#[cfg(feature = "discord")]
+fn reconnects_the_linked_discord_account_without_a_matrix_session() {
+    let mut app = Application::default();
+    app.state.discord_linked = true;
+    assert!(matches!(
+        app.dispatch(Action::RetrySync).as_slice(),
+        [Effect::Backend(Command::Discord(DiscordCommand::Reconnect))]
+    ));
+    app.state.discord_online = true;
+    assert!(app.dispatch(Action::RetrySync).is_empty());
+}
+
+#[test]
+#[cfg(feature = "discord")]
+fn reconnect_retries_discord_and_restarts_the_matrix_sync() {
+    let mut app = Application::default();
+    app.state.discord_linked = true;
+    app.state.account = Some("@me:example.org".into());
+    assert!(matches!(
+        app.dispatch(Action::RetrySync).as_slice(),
+        [
+            Effect::Backend(Command::Discord(DiscordCommand::Reconnect)),
+            Effect::Backend(Command::RetrySync),
+        ]
+    ));
+    app.state.discord_online = true;
+    assert!(matches!(
+        app.dispatch(Action::RetrySync).as_slice(),
+        [Effect::Backend(Command::RetrySync)]
+    ));
 }
 
 #[test]
@@ -229,6 +283,7 @@ fn a_login_linked_before_accounts_were_several_gets_its_name_from_the_connection
 #[cfg(feature = "discord")]
 fn an_account_row_is_never_blank() {
     let row = |id: &str, username: &str, name: &str| chat::DiscordAccount {
+        needs_login: false,
         id: id.into(),
         username: username.into(),
         name: name.into(),
@@ -289,8 +344,8 @@ fn manages_linked_discord_accounts() {
     ));
     assert_eq!(app.state.discord_link, Some(DiscordLink::Starting));
     assert!(matches!(
-        app.linking(Progress::Linked).as_slice(),
-        [Effect::Backend(Command::Discord(DiscordCommand::Start))]
+        app.linking(Progress::Linked(Default::default())).as_slice(),
+        [Effect::Backend(Command::Discord(DiscordCommand::Start(_)))]
     ));
 
     // Closing it stops linking under way.
@@ -332,11 +387,39 @@ fn links_discord_by_token() {
         app.state.discord_link,
         Some(DiscordLink::Failed(_))
     ));
+    // A file is offered only where linking said there's no keyring.
+    assert!(
+        app.dispatch(Action::KeepDiscordLoginInFile(None))
+            .is_empty()
+    );
+    // Without a keyring to keep the login, the guide opens from beside the
+    // offer, and taking it keeps the logins in a file, then links again:
+    // with the token pasted, or by code without one.
+    app.dispatch(Action::LinkDiscordToken("abc.def".into()));
+    app.linking(Progress::NoKeyring);
+    assert_eq!(app.state.discord_link, Some(DiscordLink::NoKeyring));
+    assert!(matches!(
+        app.dispatch(Action::OpenKeyringGuide).as_slice(),
+        [Effect::OpenPage(page)] if page == crate::application::KEYRING_GUIDE
+    ));
+    assert!(matches!(
+        app.dispatch(Action::KeepDiscordLoginInFile(Some("abc.def".into()))).as_slice(),
+        [Effect::KeepDiscordLoginInFile, Effect::LinkDiscordToken(token)] if token == "abc.def"
+    ));
+    assert_eq!(app.state.discord_link, Some(DiscordLink::Checking));
+    app.linking(Progress::NoKeyring);
+    assert!(matches!(
+        app.dispatch(Action::KeepDiscordLoginInFile(None))
+            .as_slice(),
+        [Effect::KeepDiscordLoginInFile, Effect::LinkDiscord]
+    ));
+    assert_eq!(app.state.discord_link, Some(DiscordLink::Starting));
+    app.linking(Progress::Failed("Discord didn't accept that token.".into()));
     // Pasted again, it signs in as linking by QR code does.
     app.dispatch(Action::LinkDiscordToken("abc.def".into()));
     assert!(matches!(
-        app.linking(Progress::Linked).as_slice(),
-        [Effect::Start(chat::Start::Restore)]
+        app.linking(Progress::Linked(Default::default())).as_slice(),
+        [Effect::Start(chat::Start::Discord(_))]
     ));
     assert!(app.state.discord_linked);
 }
@@ -504,6 +587,40 @@ fn clears_a_status_today_at_midnight() {
 
 #[test]
 #[cfg(feature = "discord")]
+fn activity_history_requires_consent_for_the_current_account() {
+    use yapfast_discord::service::{Snapshot, Status};
+    let mut app = Application::default();
+    let online = |user: &str| {
+        discord_event(Snapshot {
+            status: Status::Online,
+            user_id: Some(user.into()),
+            show_game: true,
+            ..Default::default()
+        })
+    };
+    let consent = |effects: Vec<Effect>| {
+        effects.into_iter().find_map(|effect| match effect {
+            Effect::Backend(Command::Discord(DiscordCommand::ActivityHistory(user))) => Some(user),
+            _ => None,
+        })
+    };
+    assert_eq!(consent(app.apply(online("1"))), None);
+    assert_eq!(
+        consent(app.dispatch(Action::ActivityHistory(Arc::new(["1".into()].into())))),
+        Some(Some("1".into()))
+    );
+    assert_eq!(consent(app.apply(online("2"))), None);
+    assert_eq!(consent(app.apply(online("1"))), Some(Some("1".into())));
+    assert_eq!(
+        consent(app.dispatch(Action::ActivityHistory(Default::default()))),
+        Some(None)
+    );
+    assert_eq!(consent(app.apply(online("2"))), None);
+    assert_eq!(consent(app.apply(online("1"))), None);
+}
+
+#[test]
+#[cfg(feature = "discord")]
 fn shares_the_game_as_the_account_settings_say() {
     use yapfast_discord::{
         own_activity::Playing,
@@ -553,6 +670,7 @@ fn shares_the_game_as_the_account_settings_say() {
 #[test]
 #[cfg(feature = "discord")]
 fn sets_the_status_and_holds_notifications_while_busy() {
+    use crate::chat::AccountPresence;
     use yapfast_discord::service::{Snapshot, Status};
     let mut app = Application::default();
     let snapshot = |presence: &str| Snapshot {
@@ -563,16 +681,23 @@ fn sets_the_status_and_holds_notifications_while_busy() {
     };
     app.apply(discord_event(snapshot("online")));
     assert!(
-        app.dispatch(Action::SetStatus("online".into())).is_empty(),
+        app.dispatch(Action::SetStatus(AccountPresence::Online))
+            .is_empty(),
         "it's already online"
     );
     assert!(matches!(
-        app.dispatch(Action::SetStatus("dnd".into())).as_slice(),
-        [Effect::Backend(Command::Discord(DiscordCommand::SetStatus(status)))] if status == "dnd"
+        app.dispatch(Action::SetStatus(AccountPresence::DoNotDisturb))
+            .as_slice(),
+        [Effect::Backend(Command::Discord(
+            DiscordCommand::SetStatus(AccountPresence::DoNotDisturb)
+        ))]
     ));
     app.apply(Event::StatusSet(Ok(())));
     app.apply(discord_event(snapshot("dnd")));
-    assert_eq!(app.state.discord_presence.as_deref(), Some("dnd"));
+    assert_eq!(
+        app.state.discord_presence,
+        Some(AccountPresence::DoNotDisturb)
+    );
     let notify = |app: &mut Application| {
         app.apply(Event::Notify(chat::Notification {
             room: "dm".into(),
@@ -580,6 +705,7 @@ fn sets_the_status_and_holds_notifications_while_busy() {
             body: "Around?".into(),
             avatar: None,
             mention: false,
+            ..Default::default()
         }))
     };
     assert!(
@@ -631,4 +757,56 @@ fn says_a_pasted_tokens_session_stays_signed_in_until_linking_again() {
     assert!(app.state.discord_session_kept);
     app.dispatch(Action::LinkDiscord);
     assert!(!app.state.discord_session_kept);
+}
+
+#[test]
+#[cfg(feature = "discord")]
+fn api_captcha_opens_browser_and_clears_notice_when_done() {
+    let mut app = connected();
+    let page = "http://127.0.0.1:9/captcha/42".to_owned();
+    assert!(matches!(
+        app.apply(Event::Captcha(Some(page.clone()))).as_slice(),
+        [Effect::OpenPage(opened)] if *opened == page
+    ));
+    assert!(app.state.notice.is_some());
+    assert!(app.apply(Event::Captcha(None)).is_empty());
+    assert_eq!(app.state.notice, None);
+
+    // Don't clear an unrelated notice that replaced the captcha banner.
+    app.apply(Event::Captcha(Some(page)));
+    app.state.notice = Some("Something else".into());
+    app.apply(Event::Captcha(None));
+    assert_eq!(app.state.notice.as_deref(), Some("Something else"));
+}
+
+#[test]
+#[cfg(feature = "discord")]
+fn a_stopped_connection_says_why_until_it_reconnects() {
+    use yapfast_discord::service::{Snapshot, Status};
+    let mut app = connected();
+    linked_accounts(&mut app, &["1", "2"], "2");
+    let refused = "Discord refused the saved login. Link your Discord account again.";
+    app.apply(discord_event(Snapshot {
+        status: Status::Stopped {
+            reason: refused.into(),
+            relink: true,
+        },
+        ..Default::default()
+    }));
+    assert!(!app.state.discord_online);
+    assert!(!app.state.discord_accounts[0].needs_login);
+    assert!(app.state.discord_accounts[1].needs_login);
+    assert_eq!(
+        app.state.discord_stopped,
+        Some(crate::application::DiscordStopped {
+            reason: refused.into(),
+            relink: true,
+        })
+    );
+    // Reconnecting, or another account connecting, isn't stopped.
+    app.apply(discord_event(Snapshot {
+        status: Status::Offline("Can't reach Discord. Reconnecting...".into()),
+        ..Default::default()
+    }));
+    assert_eq!(app.state.discord_stopped, None);
 }

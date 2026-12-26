@@ -102,13 +102,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item target\release\yapfast.exe dist\yapfast.exe
-          Get-Item dist\yapfast.exe | Select-Object Name, Length
+          # Plugins run in a helper that Yapfast looks for beside its own executable.
+          Copy-Item target\release\yapfast-plugins.exe dist\yapfast-plugins.exe
+          Get-Item dist\*.exe | Select-Object Name, Length
 
       - name: Upload yapfast.exe artifact
         uses: actions/upload-artifact@v4
         with:
           name: yapfast-windows-x64
-          path: dist/yapfast.exe
+          path: dist/*.exe
           retention-days: 30
 
   build-linux:
@@ -160,15 +162,15 @@ jobs:
           [ -n "${YAPFAST_P2P_DEFAULT_SIGNALING:-}" ] || unset YAPFAST_P2P_DEFAULT_SIGNALING
           cargo build --release
           mkdir -p dist
-          cp target/release/yapfast dist/yapfast
-          chmod +x dist/yapfast
-          ls -lh dist/yapfast
+          cp target/release/yapfast target/release/yapfast-plugins dist/
+          chmod +x dist/*
+          ls -lh dist
 
       - name: Upload yapfast Linux artifact
         uses: actions/upload-artifact@v4
         with:
           name: yapfast-linux-x64
-          path: dist/yapfast
+          path: dist/
           retention-days: 30
 
   publish-release:
@@ -197,9 +199,10 @@ jobs:
         run: |
           mkdir -p release
           cp artifacts/yapfast-windows-x64/yapfast.exe release/yapfast-windows-x64.exe
-          chmod +x artifacts/yapfast-linux-x64/yapfast
-          tar -czf release/yapfast-linux-x64.tar.gz -C artifacts/yapfast-linux-x64 yapfast
-          (cd release && sha256sum yapfast-windows-x64.exe yapfast-linux-x64.tar.gz > SHA256SUMS.txt)
+          cp artifacts/yapfast-windows-x64/yapfast-plugins.exe release/yapfast-plugins.exe
+          chmod +x artifacts/yapfast-linux-x64/*
+          tar -czf release/yapfast-linux-x64.tar.gz -C artifacts/yapfast-linux-x64 yapfast yapfast-plugins
+          (cd release && sha256sum yapfast-windows-x64.exe yapfast-plugins.exe yapfast-linux-x64.tar.gz > SHA256SUMS.txt)
           ls -lh release
 
           BASE_VER=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
@@ -219,9 +222,10 @@ jobs:
           SHORT_SHA="${{ steps.pkg.outputs.short_sha }}"
           gh release create "$TAG" \
             release/yapfast-windows-x64.exe \
+            release/yapfast-plugins.exe \
             release/yapfast-linux-x64.tar.gz \
             release/SHA256SUMS.txt \
             --target "$COMMIT" \
             --latest \
             --title "Yapfast P2P $TAG ($SHORT_SHA)" \
-            --notes "Build automática para Windows e Linux a partir do commit \`$SHORT_SHA\`."
+            --notes "Build automática para Windows e Linux a partir do commit \`$SHORT_SHA\`. No Windows, o \`yapfast-plugins.exe\` é opcional: só é preciso, na mesma pasta do Yapfast, para usar plugins."

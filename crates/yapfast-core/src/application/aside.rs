@@ -2,6 +2,10 @@
 //! list, as Discord opens a thread from a message: its timeline, history and
 //! composer, beside the selected room's. Expanding it shows it in place of
 //! the channel.
+//!
+//! A plugin may show any Discord channel, thread or DM there the same way
+//! (`ui.open_beside`), which stays while the main view goes to other rooms,
+//! as the owner's split view does.
 
 use super::*;
 
@@ -21,6 +25,9 @@ pub struct Aside {
     /// selected room's: the last read when it showed, or the newest its
     /// first messages had.
     pub seen: Option<String>,
+    /// A channel or DM a plugin shows beside the open room, which stays while
+    /// other rooms show, rather than a thread of the open channel.
+    pub split: bool,
 }
 
 impl AppState {
@@ -75,6 +82,21 @@ impl AppState {
     pub fn aside_can_mark_spoilers(&self) -> bool {
         self.aside_room()
             .is_some_and(|room| room.capabilities.spoilers)
+    }
+
+    /// Whether a listed room can show beside the open one: a Discord channel,
+    /// thread or DM with messages to show, other than the open one.
+    pub fn can_show_beside(&self, id: &str) -> bool {
+        self.selected.as_deref() != Some(id)
+            && !self.preview
+            && self.rooms.iter().any(|room| {
+                room.id == id
+                    && room.network == Network::Discord
+                    && !room.voice
+                    && !room.forum
+                    && !room.locked
+                    && !room.request
+            })
     }
 
     /// Whether a room's timeline is on screen: it's selected, or the thread
@@ -171,7 +193,78 @@ impl Application {
             ..Default::default()
         });
         self.aside_visible.clear();
+        self.aside_latest_visible = None;
         vec![Effect::Backend(Command::Aside(Some(room)))]
+    }
+
+    /// Shows a Discord channel, thread or DM beside the open room, in place
+    /// of what shows there, and keeps it while other rooms show; why not, for
+    /// one that can't.
+    #[cfg_attr(
+        not(feature = "plugins"),
+        allow(dead_code, reason = "only a plugin shows a room beside")
+    )]
+    pub(super) fn open_beside(&mut self, room: String) -> Result<Vec<Effect>, String> {
+        if self
+            .state
+            .aside
+            .as_ref()
+            .is_some_and(|aside| aside.split && aside.room == room)
+        {
+            return Ok(vec![]);
+        }
+        // Beside a conversation, a call or the friends list, as the owner's
+        // split view is.
+        let friends =
+            self.state.navigation == Navigation::DirectMessages && self.state.dm_screen.is_some();
+        if self.state.selected.is_none() && !friends {
+            return Err("nothing is open to show it beside".to_owned());
+        }
+        if !self.state.can_show_beside(&room) {
+            return Err(format!(
+                "{room} can't show beside the open room: it's the open one, or not a Discord \
+                 channel, thread or DM with messages to show"
+            ));
+        }
+        let mut effects = self.close_aside();
+        effects.extend(self.show_aside(room));
+        if let Some(aside) = &mut self.state.aside {
+            aside.split = true;
+        }
+        Ok(effects)
+    }
+
+    /// Shows the room beside in the main view and the main view's beside it.
+    /// The Discord channels stay open as they change places, so neither loads
+    /// again.
+    #[cfg_attr(
+        not(feature = "plugins"),
+        allow(dead_code, reason = "only a plugin shows a room beside")
+    )]
+    pub(super) fn swap_beside(&mut self) -> Result<Vec<Effect>, String> {
+        let (Some(side), Some(main)) = (
+            self.state.aside.as_ref().map(|aside| aside.room.clone()),
+            self.state.selected.clone(),
+        ) else {
+            return Err("nothing shows beside the open room".to_owned());
+        };
+        let can = self.state.rooms.iter().any(|room| {
+            room.id == main
+                && room.network == Network::Discord
+                && !room.voice
+                && !room.forum
+                && !room.locked
+                && !room.request
+        });
+        if !can {
+            return Err(format!(
+                "{main} can't show beside: it isn't a Discord text room"
+            ));
+        }
+        let mut effects = self.close_aside();
+        effects.extend(self.open(side, false));
+        effects.extend(self.open_beside(main)?);
+        Ok(effects)
     }
 
     pub(super) fn close_aside(&mut self) -> Vec<Effect> {
@@ -183,6 +276,7 @@ impl Application {
         }
         self.let_go_unread();
         self.aside_visible.clear();
+        self.aside_latest_visible = None;
         vec![Effect::Backend(Command::Aside(None))]
     }
 
@@ -255,19 +349,29 @@ impl Application {
     /// Reads the thread beside, as the open channel is read while it shows,
     /// unless Mark Unread marked it unread since it opened.
     pub(super) fn mark_aside_read(&self) -> Vec<Effect> {
-        match (self.state.aside.as_ref(), self.state.aside_room()) {
-            (Some(aside), Some(room))
-                if aside.ready
-                    && (room.unread > 0 || room.mentions > 0)
-                    && self.held_unread.as_ref() != Some(&room.id) =>
-            {
-                vec![Effect::Backend(Command::MarkRead {
-                    room: room.id.clone(),
-                    sync: self.state.sync_discord_reads,
-                })]
-            }
-            _ => vec![],
+        let (Some(aside), Some(room), Some(visible)) = (
+            self.state.aside.as_ref(),
+            self.state.aside_room(),
+            self.aside_latest_visible.as_deref(),
+        ) else {
+            return vec![];
+        };
+        if !aside.ready
+            || !self.feed_asks.focused
+            || self.state.search_shown().is_some()
+            || (room.unread == 0 && room.mentions == 0)
+            || self.held_unread.as_ref() == Some(&room.id)
+            || !aside
+                .messages
+                .last()
+                .is_some_and(|message| message.item == visible)
+        {
+            return vec![];
         }
+        vec![Effect::Backend(Command::MarkRead {
+            room: room.id.clone(),
+            sync: self.state.sync_discord_reads,
+        })]
     }
 
     /// Sends what the thread beside's composer holds.

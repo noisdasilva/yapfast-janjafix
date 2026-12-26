@@ -11,6 +11,7 @@
 //! into the box; an answer, a day or a history row searches at once.
 
 use std::ops::Range;
+use yapfast_core::i18n::tr;
 
 use chrono::{Datelike, NaiveDate};
 use iced::{
@@ -145,8 +146,9 @@ fn mode(text: &str, caret: usize, query: &search::Query) -> Mode {
         }
     }
     let start = text[..caret]
-        .rfind(char::is_whitespace)
-        .map_or(0, |at| at + 1);
+        .char_indices()
+        .rfind(|&(_, character)| character.is_whitespace())
+        .map_or(0, |(at, character)| at + character.len_utf8());
     let end = text[caret..]
         .find(char::is_whitespace)
         .map_or(text.len(), |at| caret + at);
@@ -176,9 +178,9 @@ pub fn shown(searching: &Searching, state: &AppState, history: &[String]) -> Opt
             let mut groups = Vec::new();
             // The places the word names, to jump to, before the search of
             // what's typed, as Discord's box offers its suggestions first.
-            let word_typed = text[at.clone()].trim().to_owned();
+            let word_typed = text[at.clone()].trim();
             let jumps: Vec<Row> = state
-                .search_suggestions(&word_typed)
+                .search_suggestions(word_typed)
                 .iter()
                 .map(|place| match place {
                     yapfast_core::application::Place::Room(room) => Row::Jump {
@@ -824,7 +826,7 @@ fn row_view<'a>(ctx: Ctx<'a>, row: &Row, index: usize, lit: bool) -> Element<'a,
             container(label("More filters".to_owned()))
                 .width(Length::Fill)
                 .clip(true),
-            text("dates, author type, and more")
+            text(tr("dates, author type, and more"))
                 .size(13)
                 .color(theme.muted)
                 .wrapping(text::Wrapping::None),

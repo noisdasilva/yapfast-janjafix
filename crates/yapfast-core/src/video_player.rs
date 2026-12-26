@@ -591,6 +591,7 @@ fn take(shared: &Shared, progress: &Progress, control: Control) {
         | Control::SendP2p(_)
         | Control::Switch(_)
         | Control::Audio(_)
+        | Control::Quality { .. }
         | Control::Hear(_) => {}
     }
     shared.changed.notify_all();

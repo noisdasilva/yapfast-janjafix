@@ -77,8 +77,10 @@ LiveKit's Rust crates must stay on the mutually compatible versions in
 Cargo.lock. The manifests pin the LiveKit API, protocol and WebRTC build
 helper versions. Use targeted Cargo updates and upgrade LiveKit against the
 MatrixRTC lockfile, then rebuild the native media stack. On Linux, the Nix shell
-supplies libwebrtc `webrtc-51ef663`, matching webrtc-sys-build 0.3.18. Updating
-that crate requires updating the archive URL and checksum in `nix/native.nix`
+supplies libwebrtc `webrtc-51ef663`, matching webrtc-sys-build 0.3.18.
+The [vendored build helper](../vendor/webrtc-sys-build/README.yapfast.md)
+uses zip 9 for extraction and keeps the same native library on all platforms.
+Updating the upstream helper requires updating the archive URL and checksum in `nix/native.nix`
 (Linux) and `nix/flake.nix` (Windows) too.
 
 The Linux environment includes ALSA, PulseAudio, fontconfig, FreeType, GLib,
@@ -152,9 +154,13 @@ dependency in Cargo.toml:
   layer inside another cut to it.
 - `cryoglyph`: cryoglyph 0.1.0, iced's GPU glyph atlas, with an RGB mask
   texture and dual-source blending for subpixel text.
+- `smithay-clipboard`: smithay-clipboard 0.7.3, Iced's Wayland clipboard,
+  taking files dropped on the window through its own data device, so a seat
+  has one device for both.
 - `cosmic-text`: cosmic-text 0.15.0, the text shaper, telling
   the client which characters no loaded font has, so it can load a system
-  font that covers them.
+  font that covers them, and scaling each glyph from its font's default
+  axes rather than the last variable font's.
 - `deep_filter`: libDF, DeepFilterNet's Rust implementation, from its
   repository at `d375b2d` (crates.io has only its 0.2.5), with the model it
   builds in, ported from tract 0.21 to tract 0.23.
@@ -226,12 +232,11 @@ or Intel's driver.
 
 `scripts/check` enters the development shell itself when Nix is installed, and
 uses the tools already installed otherwise. `scripts/check --fast`
-builds with the `fast` profile, as local work does. It runs, in order:
-formatting; `scripts/check-doc-links`, which fails on a Markdown link to a
-missing file or heading; Clippy with warnings denied and the tests for the
-whole workspace; a build; and the smoke test, which runs
-`target/<profile>/yapfast` from that build. These build the default features,
-the release's: the window with Discord (see [Networks](#networks)).
+builds with the `fast` profile, as local work does. It checks formatting,
+documentation links and plugin fixtures, runs Clippy with warnings denied,
+and tests the workspace. It then builds the default workspace binaries and
+runs `target/fast/yapfast --smoke-test`. The default desktop build includes
+Discord and plugins (see [Networks](#networks)).
 
 Clippy checks more than its defaults: the root `Cargo.toml`'s
 `[workspace.lints]` adds lints against clones, copies and collections the
@@ -240,6 +245,13 @@ reason on every `#[allow]` and a `// SAFETY:` comment on every `unsafe`
 block. Each crate takes them with `[lints] workspace = true`. An allow that
 only one build needs, such as dead code outside Windows or a `&mut` only
 Discord uses, goes in `#[cfg_attr(<that build>, allow(...))]`.
+
+The workspace tests exercise the plugin API, bridge and helper. The final
+plugin checks run Clippy and compile the tests for `yapfast-core` with
+`--no-default-features --features plugins`. This catches dependencies on
+features enabled by other workspace members. The [CI jobs](../CONTRIBUTING.md#pull-requests)
+split those checks across two runners. See [the measurement method](measurements/README.md#the-plugin-helper)
+for the separate plugin benchmarks.
 
 `scripts/check --matrix` adds the builds with Matrix, after those and one at
 a time, as two compiles at once can run a machine out of memory: Clippy and
@@ -424,7 +436,9 @@ the repository to `/home`, `/cargo` and `/yapfast` with `--remap-path-prefix`
 and Clang's `-ffile-prefix-map`. On Windows it takes `cargo xwin env`'s
 environment and adds the C flags to it, since `cargo xwin build` sets the
 `CFLAGS_<target>` the `cc` crate reads first; `scripts/build-windows` uses it.
-It also gives bindgen the real target: thorvg-sys's build script passes
+For Windows ARM64, `ring` calls `clang` directly. The script sets
+`--driver-mode=cl` so it accepts clang-cl's SDK include and path mapping flags.
+The script also gives bindgen the real target. The thorvg-sys build script passes
 `--target=x86_64-none-elf` on every cross build, which can't read the MSVC
 headers.
 `scripts/package-windows.py` refuses an executable holding the home folder's
@@ -482,15 +496,37 @@ on the tester's actual GPU.
 
 ## Logs
 
-Yapfast logs only its own operational events at info level and above. Dependency
-logs are disabled on purpose, because they can expose authentication data or
-message content. Yapfast ignores `RUST_LOG`; `YAPFAST_LOG=debug` turns on Yapfast's own
-debug logs (`crates/yapfast-core/src/logging.rs`), and naming some of Yapfast's
-targets, separated by commas, turns on only theirs, such as
-`YAPFAST_LOG=yapfast_discord::voice_presence` for who is in voice.
-Typed text never enters the log. Future errors must use fixed event
-names and safe classifications rather than raw protocol responses or SDK Debug
-output.
+Yapfast logs its own operational events at info level and above, including Matrix
+session storage notices. Dependency logs are disabled on purpose, because they
+can expose authentication data or message content. Yapfast ignores `RUST_LOG`.
+`YAPFAST_LOG=debug` adds Yapfast's debug events and `YAPFAST_LOG=trace` adds
+high-volume events such as gateway opcodes and individual media download
+retries. A comma-separated list of Yapfast targets enables debug events
+for those targets. For example, `YAPFAST_LOG=yapfast_discord::voice_presence`
+shows who is in voice.
+Use fixed event messages that name what happened and a tracing target that
+identifies the component. Include only fields needed to diagnose the event,
+such as status codes, attempt counts or negotiated codecs. Keep tokens,
+credentials, typed text, raw protocol or SDK errors, and full URLs out of logs.
+
+**Settings → Advanced → Log** shows the last 32 KiB of `yapfast.log`
+and refreshes it while Advanced is open. Log entries are colored by level.
+**Copy** copies the displayed text. **Clear** empties `yapfast.log`.
+Choose **Info**, **Error**, or **None**. Every build, stable included,
+defaults to **Info**, so a bug report comes with a log. An explicit
+`YAPFAST_LOG` overrides the default until a level is saved. **None**
+immediately stops desktop log output to the file and console, including output
+from existing stream workers and the plugin helper. Both read the saved level
+at launch, falling back to `YAPFAST_LOG` when no level is saved. Changes to
+**Error** or **Info** take effect for workers on their next launch.
+After 2,000 lines, the next entry starts the file over.
+An existing file larger than 4 MiB also starts over when opened for logging.
+
+If the desktop main thread panics or the desktop stops with an error, Yapfast
+saves a text report in the data directory's `crash-reports` folder and shows
+a dialog. The GitHub button opens the bug report form. Review the local file
+for private data before adding any details to the issue. If the data directory
+is inaccessible, Yapfast tries the system temporary directory.
 
 ## Initial resource measurement
 

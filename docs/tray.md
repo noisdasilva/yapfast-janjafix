@@ -12,13 +12,20 @@ release, and not one that was skipped. Restart Yapfast does what Settings →
 Advanced's button does: it leaves any call and opens a new Yapfast window
 with the saved settings.
 
-Settings → Appearance uses the application icon's choice in the tray by
-default. Turn off “Use the application icon in the tray” to choose a
+Settings → Window uses the application icon's choice in the tray by
+default, including when the application icon follows the theme. Turn off
+“Use the application icon in the tray” to choose a
 separate icon while Yapfast runs. A custom image keeps the unread dot in
-its lower-right corner. A separate choice is kept as `tray_icon` in
+its lower-right corner. On Windows and Linux, a connected call replaces the
+tray artwork with a green ring while silent, a filled green circle while
+speaking, a crossed-out microphone while muted or blocked, or crossed-out
+headphones while deafened. The filled circle stays for 300 ms after speech
+stops. When the call ends, the tray restores the chosen artwork and its unread
+dot, if any. This also works with the window closed. A separate choice is
+kept as `tray_icon` in
 `layout.json`, with an imported image saved as `tray-icon.png` beside it.
 
-Settings → Advanced has "Close to tray", on unless turned off
+Settings → Window has "Close to tray", on unless turned off
 (`close_to_tray` in `layout.json`). Off, or with no tray to show the icon,
 closing the window quits Yapfast; the setting's description
 says when there's no tray. A tray that starts after Yapfast, or comes back,
@@ -30,7 +37,7 @@ Starting Yapfast while it runs on the same data folder brings the running
 one's window forward, making it again if it was closed to the tray, and the
 new start ends (`src/instance.rs`). A start can carry one link (see
 [Links from other apps](#links-from-other-apps)), which the running Yapfast
-opens. A start with `--background`, as at sign-in, just ends. Settings → Advanced → "Allow multiple windows"
+opens. A start with `--background`, as at sign-in, just ends. Settings → Window → "Allow multiple windows"
 (`multiple_windows` in `layout.json`, off unless turned on) starts another
 Yapfast instead, with its own window and tray icon. Each folder is its own:
 another `--data-dir` always starts. The preview never asks.
@@ -97,7 +104,7 @@ registry and starts no process.
 
 ## Starting at sign-in
 
-Settings → Advanced has Discord's two switches: "Automatically open Yapfast
+Settings → Window has Discord's two switches: "Automatically open Yapfast
 when your computer starts up" starts Yapfast when the person signs in to their
 computer (`src/autostart.rs`), and "Start Yapfast minimized", greyed out while
 the first is off, adds `--background`. The entry is the setting, not
@@ -145,6 +152,12 @@ the working set. Task Manager's Memory column is the private working set,
 which the window's pages would otherwise stay in; they come back from the
 standby list if touched.
 
+Closing to the tray also drops the shared cache of decoded Discord
+previews and dismisses an open profile card. After three seconds minimized,
+the window releases its converted pictures, icons and shared preview cache.
+Restoring it before the timer expires keeps them. Minimizing leaves the
+window and the call running.
+
 The core's state stays, and so does each area's own (the rail, the sidebar,
 the timeline, the composer), so a new window shows them without asking the
 core again.
@@ -164,7 +177,7 @@ The icon is a StatusNotifierItem through [`ksni`](https://crates.io/crates/ksni)
 pure Rust over the zbus Yapfast already has for notifications, with ksni's
 async-io and blocking features, so it adds only `ksni`, `task-local`,
 `arc-swap` and `crossbeam-queue` to `Cargo.lock`. It connects to the session bus Yapfast is given. A thread
-(`yapfast-tray`) registers it and sends it the unread dot and the call as they
+(`yapfast-tray`) registers it and sends it the unread dot, microphone state and the call as they
 change, since each update waits on the bus; ksni's own thread answers the
 tray. ksni follows the StatusNotifierWatcher: Yapfast counts the tray as there
 while the watcher is.

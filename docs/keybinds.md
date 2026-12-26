@@ -11,18 +11,20 @@ Ctrl+/ opens Settings → Keybinds, which also lists the built-in shortcuts
 The window embeds [the default keymap](../assets/keybinds/default.json)
 for its shortcut matches and for the list on that page. Widget-specific
 shortcuts are handled by their widgets and appear in the same list.
-The list keeps the groups, order and words of Discord's own list (its
-`TOGGLE_HOTKEYS`) for the shortcuts the app has. Ctrl+/ and Ctrl+' also
-match with Shift, as Discord binds them, for layouts that need Shift to type
-the character.
+The list groups shortcuts by where they work and names the action Yapfast
+performs. Alternative chords appear on their own lines. Ctrl+/ and Ctrl+'
+also match with Shift, as Discord binds them, for layouts that need Shift
+to type the character.
 They work while the window is focused, require the exact modifiers, ignore
 key repeat, and rest while recording a keybind. Custom watched keybinds take
 priority when they use the same keys, so a toggle runs only once. Chat
-shortcuts wait while a dialog or settings takes the keys; mute and deafen
-still work there, just like the account buttons.
+shortcuts wait while a dialog or settings takes the keys. Mute and deafen
+still work there, just like the account buttons. F11 works throughout the
+main window, including Settings and sign-in.
 
 | Action | Shortcut |
 | --- | --- |
+| Toggle fullscreen | F11 |
 | Toggle mute / deafen | Ctrl+Shift+M / Ctrl+Shift+D |
 | Toggle pins / inbox | Ctrl+P / Ctrl+I |
 | Mark the inbox's top unread channel read | Ctrl+Shift+E |
@@ -31,6 +33,7 @@ still work there, just like the account buttons.
 | Upload a file | Ctrl+Shift+U |
 | Copy channel link | Ctrl+Shift+L |
 | Previous / next server (including DM home) | Ctrl+Alt+Up / Down |
+| Previous / next conversation in the sidebar | Alt+Up / Down |
 | Create or join a server | Ctrl+Shift+N |
 | Go to current call | Ctrl+Alt+Shift+V |
 | Answer incoming call | Ctrl+Enter |
@@ -44,16 +47,16 @@ physical letter key with a non-Latin layout.
 The list also includes the existing quick switcher (Ctrl+K), search
 (Ctrl+F and Ctrl+Shift+F), history (Alt+Left/Right), GIF picker
 (Ctrl+G in the composer), typing to focus the composer, and message
-navigation. Alt+Up in the composer still enters the messages; P pins or
-unpins the focused message when permitted. Channel navigation, keyboard
-drag and drop, and speech shortcuts are not provided by these bindings.
+navigation. Ctrl+Up in the composer enters the messages. P pins or unpins
+the focused message when permitted. Alt+Up and Alt+Down follow the visible
+sidebar order, skip voice channels, and stop at the ends of the list.
 
 ## In settings
 
-Settings → Keybinds lists them under Custom Keybinds, as Discord's page
+Settings → Keybinds lists them in its Custom keybinds card, as Discord's page
 does. Each row has an action dropdown, its keys with an inline Record
 button (Stop while recording), delete and an enable switch, and Discord's
-words for what the action does under them. Add a Keybind, beside the
+words for what the action does under them. Add a Keybind, at the card's
 title, adds an enabled row doing nothing (Unassigned) with no keys, as
 Discord's does. Disabling a row preserves its action and keys,
 but stops watching it; `enabled` is kept with the binding in `layout.json`,
@@ -78,6 +81,17 @@ keys with the core's `Recorder` (`yapfast_core::keybinds`); the client's
 `keybinds.rs` starts the watcher, which is the root crate's
 (`src/keybinds.rs`).
 
+A plugin with the `keybinds` capability adds its own actions to the list,
+each as *Plugin name: label* after Discord's ([its manifest](plugins/manifest.md#keybinds-and-sounds)).
+Choosing one and recording keys binds them; keys another keybind or push to
+talk already uses are refused, with a note saying so, so a plugin never takes a
+key Yapfast uses. A press tells the plugin that its action ran and nothing
+about the keys; a binding whose plugin is off or gone does nothing and says so.
+Keys a manifest suggests (`keybinds[].default`) are bound once, when the plugin
+is first on, as a keybind of the page's own; `plugin_keybind_defaults` in
+`layout.json` lists the actions offered so, so one removed isn't bound again,
+and suggested keys another keybind has are skipped.
+
 ## Kept in layout.json
 
 A key is kept by its scan code, as winit gives it, so it's the same key on any
@@ -88,7 +102,9 @@ its last key, with the others before it in `with`:
 ```json
 "push_to_talk_key": { "scancode": 50, "name": "M", "trigger": "m",
                       "with": [{ "scancode": 29, "name": "Left Ctrl", "trigger": "Control_L" }] },
-"keybinds": [{ "id": 1, "action": "toggle_deafen", "keys": { "scancode": 32, "name": "D" } }]
+"keybinds": [{ "id": 1, "action": "toggle_deafen", "keys": { "scancode": 32, "name": "D" } },
+             { "id": 2, "action": "plugin", "plugin": { "plugin": "com.example.controls", "action": "next" },
+               "keys": { "scancode": 49, "name": "N" } }]
 ```
 
 A single key is kept as before keybinds had more, and a build from then
@@ -140,6 +156,8 @@ send, takes it from its virtual key in the focused window's keyboard layout,
 and every code goes through winit's own mapping. Before this the hook missed
 such keys altogether, in other apps and in Yapfast. Windows' made-up Left
 Ctrl that AltGr sends holds nothing.
+Right Shift uses the same scan code as the recorder even when a hook event
+marks it as extended. Held-state checks read the right-hand key specifically.
 
 Windows may never send a key-up: the secure desktop (UAC, the lock screen)
 takes the keys, and Windows keeps input into a program run as administrator,

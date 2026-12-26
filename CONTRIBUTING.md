@@ -2,25 +2,47 @@
 
 Bug fixes and features are both welcome. Before a large change, say what you're
 building in an issue or on the
-[Yapfast Discord server](https://yapfast.com/discord-invite), so two people
-don't build the same thing. A small fix can go straight to a pull request.
+[Yapfast Discord server](https://yapfast.com/discord-invite). A small fix can go
+straight to a pull request.
+
+Follow the [Code of Conduct](CODE_OF_CONDUCT.md) when taking part in the
+project. Use the [Security Policy](SECURITY.md) to report a vulnerability
+privately.
+
+## Before you start
+
+- Search [open and draft PRs](https://github.com/yapfast/yapfast/pulls) by issue,
+  feature, or symptom. Coordinate with the author if an existing PR overlaps.
+- Run `git fetch` and branch from `origin/main`. Use a descriptive name such
+  as `fix/cpu-emoji-rendering`.
+
+## Scope and review
+
+- One feature or fix per PR. Remove unrelated formatting, renames, and refactors.
+- For large features, split out preparation, then ship independently testable
+  vertical slices. Target `main` and link prerequisite PRs in merge order.
+- Put necessary mechanical changes in separate commits. Tell reviewers which
+  commits or files they can skim.
+- Change `Cargo.lock` or CI only when required. Explain why in the PR.
+- Use [Conventional Commits](https://www.conventionalcommits.org/) for commit
+  subjects and PR titles, in the present tense, saying what changes for the
+  user: `feat(discord): join and leave threads from their menu`. The body says
+  what it does and why.
 
 ## Build and test
 
 ### Lint and formatting
 
-Install [prek](https://prek.j178.dev/installation/) 0.5.11 or newer,
+Install [prek](https://prek.j178.dev/installation/) 0.6.2 (the version used in CI),
 then run the hooks from the repository root:
 
 ```sh
 prek run --all-files
 ```
 
-Formatters apply changes; inspect them and rerun until all hooks pass.
-Repository-wide formatting is being introduced separately, so this command may
-report existing violations and modify files outside your change. For focused
-checks, use `prek run --files path/to/file.py`. The CI formatting job is temporarily
-disabled until the dependency-update and formatting-baseline PRs are merged.
+Hooks can apply changes. Inspect them and rerun until all hooks pass.
+A full run may modify files outside your change. For focused checks, use
+`prek run --files path/to/file.py`. CI runs prek when the change requires a build.
 
 For automatic checks of staged files, run
 `prek install`. If you previously installed hooks with pre-commit, replace them
@@ -28,9 +50,8 @@ with `prek install -f`. The hook in `.githooks`, enabled with
 `git config core.hooksPath .githooks`, does not need prek: it only checks Rust
 formatting, inside the Nix shell.
 
-Tools are pinned in `prek.toml`; prek installs their isolated environments on
-the first run for Ruff and clang-format. Other text and syntax checks are built
-into prek. No project Python environment or Node.js installation is needed.
+The active hooks in `prek.toml` use the installed Rust toolchain for formatting
+and prek's built-in text and syntax checks.
 
 See [Code style](docs/code-style.md) for formatting rules, exclusions and commands.
 The configuration files linked there define the rules.
@@ -53,11 +74,10 @@ cargo build --locked --profile fast
 cargo fmt --all
 ```
 
-On Linux, run these once before you ask for a review:
+On Linux, run this once before you ask for a review:
 
 ```sh
 scripts/check --fast
-scripts/test-fake-discord
 ```
 
 `scripts/check` runs formatting, doc links, Clippy, the tests and a smoke run of
@@ -126,6 +146,29 @@ A coding agent is fine. `AGENTS.md` gives it these commands and rules for
 native Cargo on Windows and Nix on Linux. Read what it wrote and run the result
 before you open the pull request.
 
+## Dependency changes
+
+Before adding a dependency, check whether a crate already used in the workspace
+can do the job. Choose the latest version compatible with the pinned Rust
+toolchain, supported platforms, and related dependencies. In the PR, name the
+new crate and version, explain why it is needed, and say why the existing
+workspace dependencies do not suffice.
+
+Whenever you add, remove, or update a dependency, run both checks from the
+repository root and report their results, including any findings and how you
+addressed them:
+
+```sh
+cargo audit --deny warnings
+cargo machete
+```
+
+Neither tool comes with the Nix dev shell; install both with
+`cargo install --locked cargo-audit cargo-machete`. `cargo audit` skips the
+advisories listed in `.cargo/audit.toml`, as CI's does; an advisory that stays
+needs an entry there with the reason. Run Cargo commands inside the Nix dev
+shell on Linux and natively on Windows.
+
 ## Memory and CPU
 
 Memory is a product goal. Share data held in two places (`Arc`, a borrow), make
@@ -137,39 +180,51 @@ cost in the pull request: the heap measured as
 [Measurements](docs/measurements/README.md) describes, and the size of the files
 it adds. A commit that saves memory gives the numbers it measured.
 
+Every optimization PR must include before and after measurements. Name the
+baseline and changed revisions, the tests or workloads and their inputs, and
+the commands or steps to reproduce them. Report the metric, units, and results
+under the same conditions, including the relevant hardware, OS, build profile,
+and number of runs. Use the `measure` profile for profiling and benchmarks.
+
 A cosmetic that downloads or animates pictures needs a switch in settings. With
 the switch off, it downloads and decodes nothing. Where a feature trades CPU for
 quality, default to the cheaper setting and put the heavier one behind a switch.
 
 ## Pull requests
 
-Pull requests to `main` run CI directly on Ubuntu, without Nix, using the Rust
-toolchain in `rust-toolchain.toml`. Strict Clippy and `cargo nextest` run in
-parallel, each with its own cache. The tests job checks the packaging font
-notices first and runs `scripts/test-fake-discord` after the workspace tests.
-The formatting job (prek, including
-rustfmt) and dependency job (cargo-audit and cargo-machete) are temporarily
-commented out until the dependency-update and formatting-baseline PRs are
-merged. The disabled audit command excludes the SQLite advisory `RUSTSEC-2026-0459`.
+[CI](.github/workflows/ci.yml) checks documentation links, translation catalogs
+and plugin fixture hashes on every pull request and push to `main`. Changes
+confined to docs, Markdown or the listed media types skip the build when the base
+commit is available. Starting CI manually runs all jobs.
 
-CI also runs on pushes to `main` and can be started manually; documentation-only
-and listed media-only changes do not trigger automatic runs. Documentation links
-are checked locally by `scripts/check-doc-links`, not by the current workflow.
-Run the Matrix checks above locally when your change needs them.
+Linux jobs use Ubuntu and the toolchain in `rust-toolchain.toml`. Two runners
+share the work, each with its own compiler cache.
 
-- Keep each pull request to one feature or fix, started from `origin/main` after
-  `git fetch`.
-- Base every pull request on `main`, including the layers of a stack, since a
-  layer merged into another layer's branch never reaches `main`. In each layer's
-  description, say which pull request goes in first.
-- Write commit subjects as Conventional Commits, in the present tense, saying
-  what changes for the user: `feat(discord): join and leave threads from their
-menu`. The body says what it does and why.
+- The Clippy job checks the workspace, then lints and links the tests for
+  `yapfast-core` with only the `plugins` feature and its dependencies.
+- The tests job checks packaging font notices, runs the workspace with
+  `cargo nextest` and runs `scripts/test-fake-discord`. It then builds the
+  default workspace binaries and runs `yapfast --smoke-test`.
+
+The other jobs run prek (including rustfmt), `cargo audit --deny warnings`
+with the exceptions in `.cargo/audit.toml`, and `cargo machete`. Use
+**Actions → Matrix and plugin DNS → Run workflow** for the extended checks.
+That workflow needs network access for the live DNS test.
+
+- Describe the problem and the resulting behavior. Link each GitHub issue the
+  PR addresses. Use `Fixes #123` when merging completes the issue, or
+  `Refs #123` when the PR covers part of it. For work tracked on the Yapfast
+  Discord server, link the issue thread or message and summarize the relevant
+  context for reviewers who cannot open it.
 - A change in behavior updates its doc in the same commit. Docs describe how
   things work now; history and measurements go in the commit message.
-- In the description, say what you ran, what you skipped and which systems you
-  tried it on. Add screenshots for a UI change, and name any new dependency with
-  the reason for it.
+- Translations are optional when you add or change UI text. To contribute
+  translations, follow the [catalog workflow](docs/i18n.md#working-with-catalogs).
+- In the description, give steps to verify the change and say what you ran,
+  what passed, what you skipped, and which systems you tried it on.
+- For every UI change, attach before and after screenshots or a recording
+  showing both states. Use the same scenario and comparable settings. For a new
+  screen or control, show the previous flow or the place where it was missing.
 - The maintainer has no Mac, so a macOS change needs a run on a real Mac by you
   or another contributor.
 

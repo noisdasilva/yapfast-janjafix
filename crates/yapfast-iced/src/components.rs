@@ -21,6 +21,7 @@ use crate::{
     pictures::Icon,
     theme::rgb,
 };
+use yapfast_core::i18n::tr;
 
 /// A framed card at its widest, a section's thumbnail, a gallery's room
 /// inside a card, a menu's box at its widest.
@@ -168,7 +169,8 @@ pub fn app_card<'a>(
                                 )
                                 .fit(Fit::Cover)
                                 .radius(PICTURE_RADIUS)
-                                .covered(attachments::covered(ctx, message, at)),
+                                .covered(attachments::covered(ctx, message, at))
+                                .worded(attachments::cover_words(ctx, message)),
                             );
                             line = line.push(attachments::pressed(ctx, index, message, at, shot));
                         }
@@ -250,7 +252,7 @@ pub fn app_card<'a>(
             CardRow::Unknown => {
                 let accent = theme.accent;
                 container(
-                    text("Yapfast can't show this part of the message yet.")
+                    text(tr("Yapfast can't show this part of the message yet."))
                         .size(14)
                         .color(theme.secondary),
                 )
@@ -334,7 +336,7 @@ fn card_button<'a>(
             .map(|url| Message::Link(url, Point::ORIGIN))
     };
     let label = if card_button.style == ButtonStyle::Premium {
-        "Open in Discord"
+        tr("Open in Discord")
     } else {
         card_button.label.as_str()
     };

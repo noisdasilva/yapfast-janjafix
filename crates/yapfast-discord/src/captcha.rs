@@ -180,7 +180,7 @@ impl Page {
                     Some(answer) = requests.next() => match answer {
                         Ok(Some(solution)) => return Ok(solution),
                         Ok(None) => {}
-                        Err(error) => tracing::debug!(%error, "a captcha page request failed"),
+                        Err(error) => tracing::debug!(failure = ?crate::api::request_failure(&error), "a captcha page request failed"),
                     },
                 }
             }
@@ -305,8 +305,7 @@ async fn relay(
             respond(stream, status.trim_end(), &kind, &body).await
         }
         Err(error) => {
-            let error = error.without_url();
-            tracing::debug!(%error, %name, "hCaptcha didn't answer through the proxy");
+            tracing::debug!(failure = ?crate::api::request_failure(&error.into()), "hCaptcha did not answer through the proxy");
             respond(stream, "502 Bad Gateway", "text/plain", b"").await
         }
     }
@@ -380,7 +379,7 @@ fn page(captcha: &Captcha, relayed: Option<&str>) -> String {
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width">
-<title>Link Discord to Yapfast</title>
+<title>Discord Captcha — Yapfast</title>
 <style>
   body {{ margin: 0; min-height: 100vh; display: flex; flex-direction: column;
     align-items: center; justify-content: center; gap: 16px;
@@ -388,8 +387,8 @@ fn page(captcha: &Captcha, relayed: Option<&str>) -> String {
   h1 {{ font-size: 20px; margin: 0; }}
   p {{ margin: 0; color: #b5bac1; }}
 </style>
-<h1>Link Discord to Yapfast</h1>
-<p id="note">Discord wants to check you're a person before it links your account.</p>
+<h1>Discord Captcha</h1>
+<p id="note">Discord wants to check you're a person before continuing.</p>
 <div id="captcha"></div>
 <script>
   const sitekey = {sitekey};
@@ -405,9 +404,9 @@ fn page(captcha: &Captcha, relayed: Option<&str>) -> String {
       const answer = await fetch(location.pathname, {{ method: "POST", body: solution }});
       note.textContent = answer.ok
         ? "Done. You can close this page and go back to Yapfast."
-        : "Yapfast didn't take it. Start linking again in Yapfast.";
+        : "Yapfast didn't take it. Try again in Yapfast.";
     }} catch {{
-      note.textContent = "Yapfast stopped waiting. Start linking again in Yapfast.";
+      note.textContent = "Yapfast stopped waiting. Try again in Yapfast.";
     }}
   }}
 </script>

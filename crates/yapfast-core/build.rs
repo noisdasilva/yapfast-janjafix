@@ -6,7 +6,11 @@
 use std::fmt::Write as _;
 use std::{env, path::PathBuf, process::Command};
 
+#[path = "build/translations.rs"]
+mod translations;
+
 fn main() {
+    translations::compile();
     theme_template();
     for file in [
         "vp8.c",
@@ -217,7 +221,6 @@ fn theme_template() {
             if path.is_dir() {
                 folders.push(path);
             } else {
-                println!("cargo:rerun-if-changed={}", path.display());
                 let relative = path
                     .strip_prefix(&root)
                     .unwrap()

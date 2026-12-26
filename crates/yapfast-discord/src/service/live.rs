@@ -25,14 +25,16 @@ pub(super) fn live_events(
 ) -> Vec<Live> {
     let channel = || data["channel_id"].as_str().unwrap_or_default().to_owned();
     let reaction = |added: bool| {
-        let (key, emoji) = message::emoji(&data["emoji"])?;
+        let (key, emoji, animated) = message::emoji(&data["emoji"])?;
         Some(Live::Reaction {
             channel: channel(),
             message: data["message_id"].as_str()?.to_owned(),
             key,
             emoji,
+            animated,
             me: data["user_id"] == me,
             added,
+            user: data["user_id"].as_str().unwrap_or_default().to_owned(),
         })
     };
     // Discord sends an answer's id as a number, but takes either.
@@ -123,9 +125,17 @@ pub(super) fn live_events(
             .collect(),
         Event::SoundboardSounds | Event::GuildSoundboardSoundsUpdate => data["guild_id"]
             .as_str()
-            .map(|guild| Live::SoundboardSounds {
-                guild: guild.to_owned(),
-                sounds: crate::soundboard::parse_all(&data["soundboard_sounds"]),
+            .map(|guild| {
+                let mut sounds = crate::soundboard::parse_all(&data["soundboard_sounds"]);
+                // Discord can name the source server only on the list. Without
+                // it an external sound would be sent as one of Discord's own.
+                for sound in &mut sounds {
+                    sound.guild.get_or_insert_with(|| guild.to_owned());
+                }
+                Live::SoundboardSounds {
+                    guild: guild.to_owned(),
+                    sounds,
+                }
             })
             .into_iter()
             .collect(),
@@ -201,15 +211,17 @@ pub(super) fn live_events(
                 .into_iter()
                 .flatten()
                 .filter_map(|reaction| Some((message::emoji(&reaction["emoji"])?, reaction)))
-                .flat_map(|((key, emoji), reaction)| {
+                .flat_map(|((key, emoji, animated), reaction)| {
                     let users = reaction["users"].as_array().into_iter().flatten();
                     users.map(move |user| Live::Reaction {
                         channel: channel(),
                         message: message.to_owned(),
                         key: key.clone(),
                         emoji: emoji.clone(),
+                        animated,
                         me: *user == me,
                         added: true,
+                        user: user.as_str().unwrap_or_default().to_owned(),
                     })
                 })
                 .collect()
@@ -244,7 +256,7 @@ pub(super) fn live_events(
             .map(|message| Live::ReactionsCleared {
                 channel: channel(),
                 message: message.to_owned(),
-                key: message::emoji(&data["emoji"]).map(|(key, _)| key),
+                key: message::emoji(&data["emoji"]).map(|(key, _, _)| key),
             })
             .into_iter()
             .collect(),
@@ -344,7 +356,7 @@ mod tests {
             "guild_id": "1",
             "reactions": [
                 {"users": ["2", "3"], "emoji": {"id": null, "name": "🎉"}},
-                {"users": ["4"], "emoji": {"id": "5", "name": "party"}},
+                {"users": ["4"], "emoji": {"id": "5", "name": "party", "animated": true}},
             ],
         });
         let names = RwLock::default();
@@ -362,20 +374,29 @@ mod tests {
                 channel,
                 message,
                 key,
+                animated,
                 me,
                 added: true,
                 ..
-            } => (channel, message, key, me),
+            } => (channel, message, key, animated, me),
             other => panic!("not an added reaction: {other:?}"),
         })
         .collect();
-        let reaction = |key: &str, me| ("10".to_owned(), "20".to_owned(), key.to_owned(), me);
+        let reaction = |key: &str, animated, me| {
+            (
+                "10".to_owned(),
+                "20".to_owned(),
+                key.to_owned(),
+                animated,
+                me,
+            )
+        };
         assert_eq!(
             added,
             [
-                reaction("🎉", false),
-                reaction("🎉", true),
-                reaction(":party:", false)
+                reaction("🎉", false, false),
+                reaction("🎉", false, true),
+                reaction(":party:", true, false)
             ]
         );
     }

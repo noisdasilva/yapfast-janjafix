@@ -158,7 +158,7 @@ errors make it taller than the minimum window. SSO and OAuth are still pending.
   already have with them, or starts an encrypted one and opens it once sync
   lists it.
 - Use the keyboard for messages: Up in an empty composer edits your last
-  message; Alt+Up moves into the messages, where arrows step (the message
+  message; Ctrl+Up moves into the messages, where arrows step (the message
   the keys are on has a marigold edge down its left), Enter opens the
   menu, A or + reacts, R replies, E edits, Delete deletes, C copies, L copies
   its link, F forwards, T opens or starts its thread, U or Alt+Enter marks a
@@ -267,9 +267,10 @@ errors make it taller than the minimum window. SSO and OAuth are still pending.
   (`assets/twemoji`, CC-BY 4.0), taken once from the Twemoji font's PNG at
   its own 72px and shrunk by area to the pixels a cell draws
   (`paint::emoji`), in the renderer's own pixel format, so a frame copies it
-  without scaling. It lists only the emoji Twemoji has a picture for. A
-  screen of rows either side of those shown is drawn with them, and
-  the custom emoji's pictures of three screens either side are asked for,
+  without scaling. It lists only the emoji Twemoji has a picture for. Two
+  rows either side of those shown are drawn with them, and
+  the custom emoji's pictures of three screens ahead of the scroll and one
+  behind it are asked for,
   nearest first, the ones this account may not use too. A cold cache or a
   scroll beyond that margin can still show placeholders until downloads finish. A
   picture asked for again moves ahead of those asked for since, so what shows
@@ -278,7 +279,7 @@ errors make it taller than the minimum window. SSO and OAuth are still pending.
   asking changes nothing on screen, so a scroll lays nothing out either. A
   section's rail button and heading are a quiet square until its server's
   icon, or for a server without one its first emoji, comes, which every
-  section asks for as the picker opens. A row further than those three
+  section asks for as the picker opens. A row further than those
   screens lets go of its custom emoji's pictures and the application's copies
   and pending requests at the same time, even when none has arrived yet, so
   scrolling through every server's emoji holds a few screens of them however far it goes; a
@@ -300,8 +301,8 @@ errors make it taller than the minimum window. SSO and OAuth are still pending.
   actually finishes. A picture Discord says isn't there, or that doesn't
   decode, isn't asked for again that session; one that failed only while
   Discord or the network was down is tried again when next asked for. Once
-  cached, emoji load from disk rather than waiting for the CDN. A row a
-  screen past
+  cached, emoji load from disk rather than waiting for the CDN. A row
+  more than two past
   those shown lets go of its Twemoji pictures, and a picker that closes lets
   go of its grid and of every custom emoji's picture but those the messages
   on screen, the topic, the hover bar's reactions and the rest of the window
@@ -342,8 +343,9 @@ errors make it taller than the minimum window. SSO and OAuth are still pending.
   as Discord's client has them. Its pictures are
   kept on disk and fetched ahead, so the tab shows them at once. The left edge
   drags it wider as it does for the GIFs and the emoji, and the grid takes
-  another 96px column for every 104px. Its tiles are those in sight and a
-  screen either side, and a scroll that brings one in hands it the element of
+  another 96px column for every 104px. Its tiles are those in sight and half a
+  row either side, their pictures asked for a little further ahead of the
+  scroll, and a scroll that brings one in hands it the element of
   one that went out. See
   [Discord](discord/messages.md#stickers).
 - GIFs, animated emoji, stickers and the picker's tiles play only while
@@ -351,13 +353,16 @@ errors make it taller than the minimum window. SSO and OAuth are still pending.
   still on the frame they were showing, and go on from there when the
   window has the focus again. Animated emoji stop too when nobody has
   touched the window for 15 seconds and while it is minimised, and go on
-  from the frame they stopped on. Accessibility's "Play GIFs, emoji and stickers",
-  at Always, plays them unfocused, but not while minimised, and at Never
-  keeps them all still. An animated custom emoji plays in message text,
-  in its reaction, in the quick reactions over a message and in its menu,
-  in the emoji picker's grid and on its card; in a status, a bio, a
-  topic, a search's results, the picker's rail and foot and the `:`
-  suggestions it shows its first frame. Only those in view play, and an
+  from the frame they stopped on. Accessibility's Animations choice, at
+  Always, plays them unfocused, but not while minimised; at Never keeps them
+  all still; and at On hover plays one only while the pointer is over it in
+  the focused window, showing a still frame otherwise. Its Animate GIFs,
+  Animate stickers, Animate emoji and Animate other images switches keep
+  each kind still on its own. An animated custom emoji plays in message text,
+  in its reaction and the Reactions window, in the quick reactions over a
+  message and in its menu, in the emoji picker's grid and on its card; in a
+  status, a bio, a topic, a search's results, the picker's rail and foot and
+  the `:` suggestions it shows its first frame. Only those in view play, and an
   emoji shown many times at one size is decoded once.
 - Who reacted, as in Discord's client: half a second on a reaction shows a
   tooltip, ":tada: reacted by Ann, Bo, Cy, and 2 others", naming the first
@@ -414,9 +419,8 @@ errors make it taller than the minimum window. SSO and OAuth are still pending.
   uploads!" past ten files with those waiting, "Your files are too powerful"
   with "Max file size is 20.00 MB please." for a file past the limit, and
   "Invalid file type" for a folder. winit takes drops on X11 and Windows; on
-  Wayland, where it has none, Yapfast keeps a data device for each seat on
-  winit's own connection, which a small thread watches, and takes
-  `text/uri-list`. A drop is taken only where the composer can take files;
+  Wayland, where it has none, the data device of Iced's clipboard takes
+  `text/uri-list` (`vendor/smithay-clipboard`). A drop is taken only where the composer can take files;
   files pasted into a message already carrying ten are refused with "A
   message carries up to 10 files." They wait above the text as tiles, with a
   preview for pictures and an
@@ -563,17 +567,17 @@ and a tiling compositor such as Hyprland, sway or niri, or any desktop not
 listed, keeps whatever the desktop draws, which may be nothing. There, and
 under any desktop's title bar, Discord's bar stays without the window's
 buttons, as Discord's client always shows it: where you are, back and
-forward, Inbox and Help; it neither moves nor resizes the window. Appearance's
+forward, Inbox and Help; it neither moves nor resizes the window. Settings → Window's
 "Show Discord's bar under it", shown while the system title bar is used and
 on by default, takes it away for the desktop's bar alone (`discord_bar` in
 `layout.json`), as GNOME's own bar over it makes two; with Yapfast's own bar
 the same setting reads "Show Discord's bar in it" and leaves a 22px bar with
 the window's buttons alone. Either way the Inbox and Help move to the
 channel's header, the inbox opening under it. "Use the
-system title bar" in Appearance overrides it either way
+system title bar" on the same page overrides it either way
 (`system_title_bar` in `layout.json`) and applies at once. Each window is
 made with the desktop's frame or without it, so the window is made again
-when the setting changes, with Settings still open on Appearance: where the
+when the setting changes, with Settings still open on Window: where the
 desktop draws no frame, as on GNOME and
 Weston, winit draws one, and adding it to a maximized window or taking it
 off makes the window larger or smaller than maximized, for which Weston ends
@@ -605,9 +609,8 @@ The window follows Discord's arrangement:
   Notification settings, whose submenu picks All messages, Only @mentions
   or Nothing, with the level that applies under it, and ticks Suppress
   @everyone and @here and Suppress all role @mentions; Hide muted
-  channels, a box to tick; Edit server profile, which opens the member
-  menu's nickname dialog for one's own nickname there, where the account
-  may change it; where the account may manage channels, Create channel
+  channels, a box to tick; Edit server profile, which opens Settings'
+  Profiles on one's profile in that server; where the account may manage channels, Create channel
   and Create category; and, in red, Leave server, which asks first and
   isn't offered to the server's owner.
 - A sidebar, 304px wide until its right edge is dragged (180px to 380px,
@@ -745,7 +748,7 @@ The window follows Discord's arrangement:
   their roles in a submenu of checkboxes, and Time out, Kick and Ban last, in
   red, as this account's permissions and its rank against theirs allow, then
   Copy ID; see [Discord](discord/servers.md#a-server-members-menu). One's own
-  has Edit server profile, which opens the profile editor on one's profile
+  has Edit server profile, which opens Settings' Profiles on one's profile
   in that server. In a Discord
   server's call, or under a voice channel, their volume sits above that
   menu, which adds a Mute just for you, Move to and, in red, Server mute,

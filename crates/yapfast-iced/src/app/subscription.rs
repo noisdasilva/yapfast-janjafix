@@ -18,6 +18,11 @@ impl App {
     /// test display's commands.
     pub fn subscription(&self) -> Subscription<Message> {
         let keys = keyboard::listen().filter_map(|event| match event {
+            keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(key::Named::Delete),
+                repeat: true,
+                ..
+            } => None,
             // Ctrl+Shift+T held turns a theme off once.
             keyboard::Event::KeyPressed {
                 key,
@@ -40,6 +45,20 @@ impl App {
             keyboard::Event::ModifiersChanged(modifiers) => Some(Message::Modifiers(modifiers)),
             _ => None,
         });
+        // The composer can consume Delete as a text edit. Still track the
+        // key for a click in either timeline.
+        let delete_key = iced::event::listen_with(|event, _, _| match event {
+            iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(key::Named::Delete),
+                repeat: false,
+                ..
+            }) => Some(Message::DeleteKey(true)),
+            iced::Event::Keyboard(keyboard::Event::KeyReleased {
+                key: keyboard::Key::Named(key::Named::Delete),
+                ..
+            }) => Some(Message::DeleteKey(false)),
+            _ => None,
+        });
         let fonts = Subscription::run(fonts::wakes).map(|()| Message::FontsLoaded);
         let drops = iced::event::listen_with(|event, _, _| match event {
             iced::Event::Window(event) => crate::uploads::drops(&event),
@@ -59,6 +78,7 @@ impl App {
         });
         let mut subscriptions = vec![
             keys,
+            delete_key,
             fonts,
             system_theme(),
             drops,
@@ -82,6 +102,17 @@ impl App {
                 .push(iced::time::every(Duration::from_millis(250)).map(Message::ThemeTrialTick));
         }
         let ctx = self.ctx();
+        if self
+            .win
+            .settings
+            .get()
+            .is_some_and(|settings| settings.section() == crate::settings::Section::Advanced)
+        {
+            subscriptions.push(
+                iced::time::every(Duration::from_secs(2))
+                    .map(|_| super::settings(crate::settings::Event::LogTick)),
+            );
+        }
         // A theme's status line or top bar with the time looks at the clock
         // every ten seconds, as Slint's does.
         if self.themes.chrome(&self.theme.id).is_some_and(shows_time) {
@@ -134,20 +165,24 @@ impl App {
             }
             _ => None,
         }));
+        if !self.recording_keybind() {
+            subscriptions.push(iced::event::listen_with(
+                |event, status, window| match event {
+                    iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                        key,
+                        physical_key,
+                        modifiers,
+                        repeat: false,
+                        ..
+                    }) => crate::shortcuts::heard(&key, physical_key, modifiers, status, window),
+                    _ => None,
+                },
+            ));
+        }
         // Ctrl+K opens the quick switcher wherever the keys are, and Ctrl+F
         // or Ctrl+Shift+F goes to the conversation's search, as Discord's
         // binds are: Ctrl+F fills in a server channel's `in:` first.
         if crate::signin::workspace(self) && !self.recording_keybind() {
-            subscriptions.push(iced::event::listen_with(|event, status, _| match event {
-                iced::Event::Keyboard(keyboard::Event::KeyPressed {
-                    key,
-                    physical_key,
-                    modifiers,
-                    repeat: false,
-                    ..
-                }) => crate::shortcuts::heard(&key, physical_key, modifiers, status),
-                _ => None,
-            }));
             subscriptions.push(iced::event::listen_with(|event, _, _| match event {
                 iced::Event::Keyboard(keyboard::Event::KeyPressed {
                     key,
@@ -195,8 +230,66 @@ impl App {
                     .map(|_| Message::Call(crate::call::Event::Second)),
             );
         }
+        // The recording bar's clock goes on while a plugin records.
+        #[cfg(feature = "plugins")]
+        if self.client.state().plugin_recording.is_some() {
+            subscriptions.push(iced::time::every(Duration::from_secs(1)).map(|_| Message::Nothing));
+        }
+        // The site question's clock, and the devtools' view of a plugin, each
+        // second while they show.
+        #[cfg(feature = "plugins")]
+        if self.client.state().plugin_consent.is_some() {
+            subscriptions.push(
+                iced::time::every(Duration::from_secs(1))
+                    .map(|_| Message::Dialog(crate::dialogs::Event::ConsentTick)),
+            );
+        }
+        #[cfg(feature = "plugins")]
+        // The warning about a plugin and Discord's limits closes on its own.
+        if self.client.state().plugin_rate_warning.is_some() {
+            subscriptions.push(
+                iced::time::every(Duration::from_secs(1))
+                    .map(|_| Message::PluginRate(crate::plugin_slots::RateAct::Tick)),
+            );
+        }
+        // Streamer mode looks for capture programs while it's to come on
+        // with one.
+        if self.layout.streamer_mode.while_capturing {
+            subscriptions.push(
+                iced::time::every(crate::privacy::SCAN_EVERY)
+                    .map(|_| Message::Privacy(crate::privacy::Event::Scan)),
+            );
+        }
+        subscriptions.extend(crate::privacy_notice::subscriptions(self));
+        // A plugin's toast goes on its own after a while, and comes and goes
+        // in the theme's motion.
+        #[cfg(feature = "plugins")]
+        subscriptions.extend(crate::plugin_toasts::subscriptions(self));
+        // Every key, for the plugins that listen (`key_down`, `key_up`).
+        #[cfg(feature = "plugins")]
+        subscriptions.extend(crate::plugin_keys::subscription(self));
+        // The Installed tab and a plugin's page show what each plugin costs
+        // now, which moves every second.
+        #[cfg(feature = "plugins")]
+        if self.win.settings.get().is_some_and(|settings| {
+            settings.section == Some(crate::settings::Section::Plugins)
+                && (settings.plugins.open.is_some()
+                    || settings.plugins.tab == crate::settings::PluginTab::Installed)
+        }) {
+            subscriptions.push(iced::time::every(Duration::from_secs(1)).map(|_| {
+                crate::app::settings(crate::settings::Event::Plugin(
+                    crate::settings::PluginEvent::Tick,
+                ))
+            }));
+        }
         subscriptions.extend(crate::arrange::arrange_subscription(self));
+        subscriptions.extend(crate::keybinds::window_keys(self));
         subscriptions.extend(crate::rail::drag_subscription(self));
+        subscriptions.extend(crate::row_drag::subscription(self));
+        subscriptions.extend(crate::pane_fold::subscription(self));
+        subscriptions.extend(crate::members::pane_subscription(self));
+        #[cfg(feature = "plugins")]
+        subscriptions.extend(crate::plugin_tabs::drag_subscription(self));
         subscriptions.extend(crate::uploads::follow_subscription(self));
         if shown {
             subscriptions.extend(crate::typing::subscription(self));
@@ -204,7 +297,11 @@ impl App {
         subscriptions.push(crate::away::away_subscription(self));
         subscriptions.extend(crate::peek::subscription(self));
         subscriptions.extend(crate::menus::subscription(self));
+        subscriptions.extend(crate::profile::editor::styles_subscription(self));
         subscriptions.push(crate::keybinds::window_talk_keys());
+        if self.client.state().voice.active() {
+            subscriptions.push(Subscription::run(talk_keys).map(Message::TalkKey));
+        }
         if self.call.grab.is_some() || self.call.resize.is_some() {
             subscriptions.push(iced::event::listen_with(|event, _, _| match event {
                 iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
@@ -260,6 +357,20 @@ fn shows_time(chrome: &yapfast_core::themes::chrome::Chrome) -> bool {
         .as_ref()
         .is_some_and(|line| line.text.contains("{time}"))
         || chrome.topbar.as_ref().is_some_and(|bar| bar.shows_time())
+}
+
+/// Each press and release of the push-to-talk and push-to-mute keys.
+fn talk_keys() -> impl Stream<Item = yapfast_core::push_to_talk::Key> {
+    use tokio::sync::broadcast::error::RecvError;
+    stream::unfold(yapfast_core::push_to_talk::keys(), |mut keys| async move {
+        loop {
+            match keys.recv().await {
+                Ok(key) => return Some((key, keys)),
+                Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => return None,
+            }
+        }
+    })
 }
 
 /// The desktop's light or dark, as it is and as it changes: winit's, except

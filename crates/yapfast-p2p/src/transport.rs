@@ -280,11 +280,19 @@ pub async fn stun_binding_query(socket: &UdpSocket, server: SocketAddr) -> Optio
         if socket.send_to(&req, server).await.is_err() {
             return None;
         }
-        let mut buf = [0u8; 512];
-        if let Ok(Ok((len, _))) =
-            tokio::time::timeout(Duration::from_millis(350), socket.recv_from(&mut buf)).await
-            && let Some(addr) = parse_stun_binding_response(&buf[..len], &tx_id)
-        {
+        let mut buf = [0u8; 2048];
+        // A streamer asks on the socket its viewers already send to, so
+        // others' packets may come before the answer.
+        let answer = async {
+            loop {
+                if let Ok((len, _)) = socket.recv_from(&mut buf).await
+                    && let Some(addr) = parse_stun_binding_response(&buf[..len], &tx_id)
+                {
+                    return addr;
+                }
+            }
+        };
+        if let Ok(addr) = tokio::time::timeout(Duration::from_millis(350), answer).await {
             return Some(addr);
         }
     }

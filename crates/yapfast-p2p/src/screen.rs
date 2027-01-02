@@ -46,6 +46,15 @@ const PEER_PING_INTERVAL: Duration = Duration::from_secs(2);
 /// streamer for this long (catches abrupt exits when Bye/PeerLeft is missed).
 const PEER_STALL_DIRECT: Duration = Duration::from_secs(6);
 const PEER_STALL_INITIAL: Duration = Duration::from_secs(12);
+/// How long a viewer waits for the first packet after the streamer accepts
+/// before it asks again from a fresh socket (see [`WatchAttempt::start`]).
+const DIRECT_RETRY_AFTER: Duration = Duration::from_secs(2);
+const DIRECT_RETRIES: u32 = 2;
+/// How often a viewer that asks again keeps its NAT open towards the streamer
+/// until the streamer accepts.
+const PREPUNCH_EVERY: Duration = Duration::from_millis(500);
+/// Opens the NAT towards a peer; too short to be a packet, so it's ignored.
+const PREPUNCH: &[u8] = &[0];
 /// Cap screen-share bitrate when relaying through TCP WebSocket so it stays
 /// crisp 1080p60 without saturating a micro relay VM (direct UDP uses the
 /// full configured cap, up to 20 Mbps at 1080p and 32 Mbps at 1440p/4K).
@@ -863,6 +872,88 @@ impl P2pStreamReceiver {
     }
 }
 
+/// One request to watch: its own socket, session and keys.
+struct WatchAttempt {
+    udp: Option<Arc<UdpSocket>>,
+    session_id: u64,
+    eph: EphemeralKeypair,
+    epk: [u8; 32],
+    request: SignalingMsg,
+    /// Where the streamer said it can be reached when it accepted before.
+    known: Vec<std::net::SocketAddr>,
+}
+
+impl WatchAttempt {
+    /// Prepares a request from a fresh socket. With `known`, the streamer's
+    /// addresses from a request it accepted but never connected to, the
+    /// socket first sends to each of them.
+    ///
+    /// Some NATs move a socket to another public port once a peer's packet
+    /// arrives before the socket sent that peer anything. A streamer punches
+    /// as soon as it accepts, so behind such a NAT the address the viewer
+    /// gave it stops working. A fresh socket that sends first keeps its port.
+    async fn start(
+        session: &P2pWatchSession,
+        room_id: &str,
+        identity: &Identity,
+        decode_codecs: Vec<VideoCodec>,
+        known: Vec<std::net::SocketAddr>,
+    ) -> Result<Self> {
+        let (udp, candidates) = bind_udp_and_discover(&session.config).await?;
+        let session_id = rand::random::<u64>().max(1);
+        let eph = EphemeralKeypair::generate();
+        let epk = eph.public_bytes();
+        let transcript = watch_request_transcript(
+            room_id,
+            MediaKind::Screen,
+            &session.user_id,
+            &session.streamer_user_id,
+            session_id,
+            &epk,
+        );
+        let request = SignalingMsg::WatchRequest {
+            from_user: session.user_id.clone(),
+            to_user: session.streamer_user_id.clone(),
+            from_pubkey: identity.pubkey_hex().to_owned(),
+            kind: MediaKind::Screen,
+            session_id,
+            ephemeral_pk: hex_encode(&epk),
+            signature: hex_encode(&identity.sign(WATCH_REQ_DOMAIN, &transcript)),
+            candidates: if session.config.privacy_relay_only {
+                Vec::new()
+            } else {
+                candidates
+            },
+            decode_codecs,
+        };
+        let attempt = Self {
+            udp,
+            session_id,
+            eph,
+            epk,
+            request,
+            known,
+        };
+        if !attempt.known.is_empty() {
+            // Time for them to pass the NAT before the streamer hears of
+            // the socket, and more than one as UDP loses some.
+            for _ in 0..3 {
+                attempt.prepunch().await;
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        }
+        Ok(attempt)
+    }
+
+    async fn prepunch(&self) {
+        if let Some(udp) = &self.udp {
+            for &addr in &self.known {
+                let _ = udp.send_to(PREPUNCH, addr).await;
+            }
+        }
+    }
+}
+
 async fn run_receiver(
     session: P2pWatchSession,
     shared: Arc<Shared>,
@@ -872,9 +963,10 @@ async fn run_receiver(
 ) -> Result<()> {
     let identity = Identity::load_or_create(session.identity_path.as_deref());
     let room_id = session.config.room_id(&session.channel_id);
-    let (udp, local_candidates) = tokio::select! {
+    let decodes = lock(&shared.offers).clone();
+    let mut attempt = tokio::select! {
         _ = &mut stop_rx => return Ok(()),
-        res = bind_udp_and_discover(&session.config) => res?,
+        res = WatchAttempt::start(&session, &room_id, &identity, decodes.clone(), Vec::new()) => res?,
     };
     let allow_ws_relay = !session.config.is_nostr();
 
@@ -892,42 +984,17 @@ async fn run_receiver(
         lock(&shared.viewers).clone_from(list);
     }
 
-    let session_id = rand::random::<u64>().max(1);
-    let viewer_eph = EphemeralKeypair::generate();
-    let viewer_epk = viewer_eph.public_bytes();
-    let req_transcript = watch_request_transcript(
-        &room_id,
-        MediaKind::Screen,
-        &session.user_id,
-        &session.streamer_user_id,
-        session_id,
-        &viewer_epk,
-    );
-    let req_sig = identity.sign(WATCH_REQ_DOMAIN, &req_transcript);
-    let decodes = lock(&shared.offers).clone();
-
-    let watch_req = SignalingMsg::WatchRequest {
-        from_user: session.user_id.clone(),
-        to_user: session.streamer_user_id.clone(),
-        from_pubkey: identity.pubkey_hex().to_owned(),
-        kind: MediaKind::Screen,
-        session_id,
-        ephemeral_pk: hex_encode(&viewer_epk),
-        signature: hex_encode(&req_sig),
-        candidates: if session.config.privacy_relay_only {
-            Vec::new()
-        } else {
-            local_candidates
-        },
-        decode_codecs: decodes,
-    };
-    sig.send_msg(&watch_req);
+    sig.send_msg(&attempt.request);
     tracing::info!(
         streamer = %session.streamer_user_id,
         "requested P2P screen share"
     );
 
     let mut peer: Option<PeerLink> = None;
+    let mut accepted_at = Instant::now();
+    let mut heard_peer = false;
+    let mut retries = 0;
+    let mut last_prepunch = Instant::now();
     let mut sig_alive = true;
     let mut reassembler = FrameReassembler::default();
     let mut last_pli = Instant::now() - PLI_THROTTLE;
@@ -963,7 +1030,7 @@ async fn run_receiver(
                                 ..
                             } if from_user == session.streamer_user_id
                                 && to_user == session.user_id
-                                && acc_sid == session_id =>
+                                && acc_sid == attempt.session_id =>
                             {
                                 let Some(streamer_epk) = hex_decode_fixed::<32>(&ephemeral_pk) else {
                                     bail!("invalid streamer ephemeral key");
@@ -976,40 +1043,50 @@ async fn run_receiver(
                                     MediaKind::Screen,
                                     &from_user,
                                     &to_user,
-                                    session_id,
-                                    &viewer_epk,
+                                    attempt.session_id,
+                                    &attempt.epk,
                                     &streamer_epk,
                                 );
                                 if !Identity::verify(&from_pubkey, WATCH_ACC_DOMAIN, &acc_transcript, &sig_bytes) {
                                     bail!("streamer Ed25519 signature verification failed");
                                 }
-                                let shared_secret = viewer_eph.diffie_hellman(streamer_epk);
+                                let shared_secret = attempt.eph.diffie_hellman(streamer_epk);
                                 let cipher = SessionCipher::derive(
                                     Side::Viewer,
                                     shared_secret,
                                     &session.config.group_secret,
                                     &room_id,
-                                    session_id,
+                                    attempt.session_id,
                                     streamer_epk,
-                                    viewer_epk,
+                                    attempt.epk,
                                 );
                                 let relay_only = session.config.privacy_relay_only || candidates.is_empty();
+                                let mut addrs = parse_candidates(&candidates);
+                                if !relay_only {
+                                    for addr in &attempt.known {
+                                        if !addrs.contains(addr) {
+                                            addrs.push(*addr);
+                                        }
+                                    }
+                                }
                                 let mut link = PeerLink::new(
                                     from_user,
                                     ClientRole::ScreenShare,
-                                    session_id,
+                                    attempt.session_id,
                                     cipher,
-                                    parse_candidates(&candidates),
+                                    addrs,
                                     relay_only,
                                     allow_ws_relay,
                                 );
-                                link.maybe_punch(udp.as_deref()).await;
+                                link.maybe_punch(attempt.udp.as_deref()).await;
                                 let pli = ControlPacket::Pli.encode();
-                                let _ = link.send_encrypted(KIND_CONTROL, &pli, udp.as_deref(), sig.relay_tx.as_ref()).await;
+                                let _ = link.send_encrypted(KIND_CONTROL, &pli, attempt.udp.as_deref(), sig.relay_tx.as_ref()).await;
                                 last_pli = Instant::now();
                                 last_peer_rx = Instant::now();
                                 last_ping = Instant::now();
                                 peer = Some(link);
+                                accepted_at = Instant::now();
+                                heard_peer = false;
                                 tracing::info!(
                                     streamer = %session.streamer_user_id,
                                     candidates = candidates.len(),
@@ -1017,7 +1094,7 @@ async fn run_receiver(
                                 );
                                 *lock(&shared.link) = LinkState::Connected;
                             }
-                            SignalingMsg::WatchReject { reason, session_id: rej_sid, .. } if rej_sid == session_id => {
+                            SignalingMsg::WatchReject { reason, session_id: rej_sid, .. } if rej_sid == attempt.session_id => {
                                 bail!("P2P stream rejected: {reason}");
                             }
                             SignalingMsg::PeerLeft { user_id, role: ClientRole::ScreenShare }
@@ -1040,7 +1117,7 @@ async fn run_receiver(
                         }
                     }
                     Some(SignalingEvent::Relay { session_id: sid, packet, .. }) => {
-                        if sid == session_id
+                        if sid == attempt.session_id
                             && let Some(link) = peer.as_mut()
                         {
                             match handle_receiver_packet(
@@ -1051,11 +1128,14 @@ async fn run_receiver(
                                 &frames_tx,
                                 &sounds_tx,
                                 &mut last_pli,
-                                udp.as_deref(),
+                                attempt.udp.as_deref(),
                                 sig.relay_tx.as_ref(),
                             ).await {
                                 PacketOutcome::Ignored => {}
-                                PacketOutcome::Active => last_peer_rx = Instant::now(),
+                                PacketOutcome::Active => {
+                                    last_peer_rx = Instant::now();
+                                    heard_peer = true;
+                                }
                                 PacketOutcome::Ended => break,
                             }
                         }
@@ -1078,18 +1158,19 @@ async fn run_receiver(
                     }
                 }
             }
-            udp_res = recv_udp(udp.as_deref(), &mut udp_buf), if udp.is_some() => {
+            udp_res = recv_udp(attempt.udp.as_deref(), &mut udp_buf), if attempt.udp.is_some() => {
                 if let Ok((len, from)) = udp_res {
                     let pkt = &udp_buf[..len];
                     if let Some(link) = peer.as_mut() {
                         let was_direct = link.is_direct();
-                        let handled_punch = link.handle_udp_punch(pkt, from, udp.as_deref()).await;
+                        let handled_punch = link.handle_udp_punch(pkt, from, attempt.udp.as_deref()).await;
                         if handled_punch {
                             last_peer_rx = Instant::now();
+                            heard_peer = true;
                         }
                         if !was_direct && link.is_direct() {
                             let pli = ControlPacket::Pli.encode();
-                            let _ = link.send_encrypted(KIND_CONTROL, &pli, udp.as_deref(), sig.relay_tx.as_ref()).await;
+                            let _ = link.send_encrypted(KIND_CONTROL, &pli, attempt.udp.as_deref(), sig.relay_tx.as_ref()).await;
                             last_pli = Instant::now();
                         }
                         if !handled_punch {
@@ -1101,11 +1182,14 @@ async fn run_receiver(
                                 &frames_tx,
                                 &sounds_tx,
                                 &mut last_pli,
-                                udp.as_deref(),
+                                attempt.udp.as_deref(),
                                 sig.relay_tx.as_ref(),
                             ).await {
                                 PacketOutcome::Ignored => {}
-                                PacketOutcome::Active => last_peer_rx = Instant::now(),
+                                PacketOutcome::Active => {
+                                    last_peer_rx = Instant::now();
+                                    heard_peer = true;
+                                }
                                 PacketOutcome::Ended => break,
                             }
                         }
@@ -1115,16 +1199,50 @@ async fn run_receiver(
             _ = tick.tick() => {
                 if peer.is_none() && last_req.elapsed() >= Duration::from_millis(2500) {
                     last_req = Instant::now();
-                    sig.send_msg(&watch_req);
+                    sig.send_msg(&attempt.request);
+                }
+                if peer.is_none() && last_prepunch.elapsed() >= PREPUNCH_EVERY {
+                    last_prepunch = Instant::now();
+                    attempt.prepunch().await;
+                }
+                let silent = sig_alive
+                    && attempt.udp.is_some()
+                    && !heard_peer
+                    && retries < DIRECT_RETRIES
+                    && accepted_at.elapsed() >= DIRECT_RETRY_AFTER;
+                if let Some(link) = peer.take_if(|link| silent && !link.relay_only) {
+                    retries += 1;
+                    tracing::info!(
+                        streamer = %session.streamer_user_id,
+                        retries,
+                        "nothing came from the P2P streamer; asking again from a fresh socket"
+                    );
+                    attempt = tokio::select! {
+                        _ = &mut stop_rx => return Ok(()),
+                        res = WatchAttempt::start(
+                            &session,
+                            &room_id,
+                            &identity,
+                            decodes.clone(),
+                            link.candidates,
+                        ) => res?,
+                    };
+                    reassembler = FrameReassembler::default();
+                    sig.send_msg(&attempt.request);
+                    last_req = Instant::now();
+                    last_prepunch = Instant::now();
+                    accept_deadline
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + Duration::from_secs(15));
                 }
                 if let Some(link) = peer.as_mut() {
-                    link.maybe_punch(udp.as_deref()).await;
+                    link.maybe_punch(attempt.udp.as_deref()).await;
                     let now = Instant::now();
                     if last_ping.elapsed() >= PEER_PING_INTERVAL {
                         let ping = ControlPacket::Ping(ping_seq).encode();
                         ping_seq = ping_seq.wrapping_add(1);
                         let _ = link
-                            .send_encrypted(KIND_CONTROL, &ping, udp.as_deref(), sig.relay_tx.as_ref())
+                            .send_encrypted(KIND_CONTROL, &ping, attempt.udp.as_deref(), sig.relay_tx.as_ref())
                             .await;
                         last_ping = now;
                     }
@@ -1137,13 +1255,13 @@ async fn run_receiver(
                         bail!("the streamer stopped responding");
                     }
                     let poll_out = reassembler.poll(now);
-                    send_reassembly_feedback(link, &poll_out.nacks, poll_out.request_pli, &mut last_pli, udp.as_deref(), sig.relay_tx.as_ref()).await;
+                    send_reassembly_feedback(link, &poll_out.nacks, poll_out.request_pli, &mut last_pli, attempt.udp.as_deref(), sig.relay_tx.as_ref()).await;
                     if shared.keyframe.swap(false, Ordering::Relaxed)
                         && last_pli.elapsed() >= PLI_THROTTLE
                     {
                         reassembler.mark_awaiting_keyframe();
                         let pli = ControlPacket::Pli.encode();
-                        let _ = link.send_encrypted(KIND_CONTROL, &pli, udp.as_deref(), sig.relay_tx.as_ref()).await;
+                        let _ = link.send_encrypted(KIND_CONTROL, &pli, attempt.udp.as_deref(), sig.relay_tx.as_ref()).await;
                         last_pli = Instant::now();
                     }
                 }
@@ -1154,14 +1272,19 @@ async fn run_receiver(
     if let Some(link) = peer.as_mut() {
         let bye = ControlPacket::Bye.encode();
         let _ = link
-            .send_encrypted(KIND_CONTROL, &bye, udp.as_deref(), sig.relay_tx.as_ref())
+            .send_encrypted(
+                KIND_CONTROL,
+                &bye,
+                attempt.udp.as_deref(),
+                sig.relay_tx.as_ref(),
+            )
             .await;
     }
     sig.send_msg(&SignalingMsg::StopWatch {
         from_user: session.user_id,
         to_user: session.streamer_user_id,
         kind: MediaKind::Screen,
-        session_id,
+        session_id: attempt.session_id,
     });
     tokio::time::sleep(Duration::from_millis(60)).await;
     Ok(())
@@ -1273,5 +1396,142 @@ async fn recv_udp(
     match udp {
         Some(sock) => sock.recv_from(buf).await,
         None => std::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    use super::*;
+
+    /// The next request to watch, past the room's other news.
+    async fn next_request(sig: &mut SignalingSession) -> (u64, [u8; 32], Vec<String>) {
+        loop {
+            if let Some(SignalingEvent::Msg(SignalingMsg::WatchRequest {
+                session_id,
+                ephemeral_pk,
+                candidates,
+                ..
+            })) = sig.events_rx.recv().await
+            {
+                let key = hex_decode_fixed::<32>(&ephemeral_pk).unwrap();
+                return (session_id, key, candidates);
+            }
+        }
+    }
+
+    /// A streamer that accepts but whose packets never come, as behind a NAT
+    /// that moved the viewer's port: the viewer asks again from another
+    /// socket, which sends to the streamer before the streamer hears of it.
+    #[tokio::test]
+    async fn a_viewer_nothing_reaches_asks_again_from_a_socket_that_sent_first() {
+        let secret = "retry-secret";
+        let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let server = p2p_signaling::start_server(bind, Some(bind), secret.to_owned())
+            .await
+            .unwrap();
+        let config = P2pConfig {
+            signaling_url: format!("ws://{}/ws", server.ws_addr),
+            group_secret: secret.to_owned(),
+            stun_addr: server.udp_addr.map(|addr| addr.to_string()),
+            ..Default::default()
+        };
+        let room = config.room_id("channel");
+        let identity = Identity::ephemeral();
+        let mut sig =
+            SignalingSession::connect(&config, &room, "1", ClientRole::ScreenShare, &identity)
+                .await
+                .unwrap();
+        let udp = UdpSocket::bind(bind).await.unwrap();
+        let here = udp.local_addr().unwrap();
+        let accept = |session_id: u64, viewer: [u8; 32]| {
+            let eph = EphemeralKeypair::generate();
+            let transcript = watch_accept_transcript(
+                &room,
+                MediaKind::Screen,
+                "1",
+                "2",
+                session_id,
+                &viewer,
+                &eph.public_bytes(),
+            );
+            let message = SignalingMsg::WatchAccept {
+                from_user: "1".into(),
+                to_user: "2".into(),
+                from_pubkey: identity.pubkey_hex().to_owned(),
+                kind: MediaKind::Screen,
+                session_id,
+                ephemeral_pk: hex_encode(&eph.public_bytes()),
+                signature: hex_encode(&identity.sign(WATCH_ACC_DOMAIN, &transcript)),
+                candidates: vec![here.to_string()],
+                chosen_codec: VideoCodec::H264,
+            };
+            (eph, message)
+        };
+        let receiver = P2pStreamReceiver::start(
+            P2pWatchSession {
+                config: config.clone(),
+                channel_id: "channel".into(),
+                user_id: "2".into(),
+                streamer_user_id: "1".into(),
+                identity_path: None,
+            },
+            vec![VideoCodec::H264],
+        )
+        .unwrap();
+
+        let (first, key, first_addrs) = next_request(&mut sig).await;
+        sig.send_msg(&accept(first, key).1);
+        let (second, key, addrs) = loop {
+            // A request is sent again until its accept arrives.
+            let request = next_request(&mut sig).await;
+            if request.0 != first {
+                break request;
+            }
+        };
+        assert!(addrs.iter().all(|addr| !first_addrs.contains(addr)));
+        // What had come by the time of the request, from the first socket too.
+        let mut buf = [0u8; 2048];
+        let mut sent_first = false;
+        while let Ok((_, from)) = udp.try_recv_from(&mut buf) {
+            sent_first |= addrs.contains(&from.to_string());
+        }
+        assert!(sent_first, "the new socket sends before the streamer does");
+
+        let (eph, message) = accept(second, key);
+        sig.send_msg(&message);
+        let cipher = SessionCipher::derive(
+            Side::Streamer,
+            eph.diffie_hellman(key),
+            secret,
+            &room,
+            second,
+            eph.public_bytes(),
+            key,
+        );
+        let mut link = PeerLink::new(
+            "2".into(),
+            ClientRole::ScreenWatch,
+            second,
+            cipher,
+            parse_candidates(&addrs),
+            false,
+            true,
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !link.is_direct() {
+                link.maybe_punch(Some(&udp)).await;
+                let wait = Duration::from_millis(100);
+                if let Ok(Ok((len, from))) =
+                    tokio::time::timeout(wait, udp.recv_from(&mut buf)).await
+                {
+                    link.handle_udp_punch(&buf[..len], from, Some(&udp)).await;
+                }
+            }
+        })
+        .await
+        .expect("the second request connects");
+        assert_eq!(receiver.link(), LinkState::Connected);
     }
 }
